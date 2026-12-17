@@ -1,0 +1,66 @@
+name: NEXORA - Stage 6F.6/6F.7 closure + concurrent rig
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_run_id:
+        description: 'Run ID holding rehearsal-r1 artifact (R2 release already published)'
+        required: true
+        default: '50141044721'
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  R1_VERSION: '2.3.0'
+  R2_VERSION: '2.3.1'
+
+jobs:
+  rig:
+    name: 6F.6/6F.7 closure + concurrent rig (R1 to R2, catalog seq6 staged read-only)
+    runs-on: windows-latest
+    timeout-minutes: 300
+    steps:
+      - name: Checkout rehearsal repo (rig)
+        uses: actions/checkout@v4
+        with:
+          path: rehearsal
+
+      - name: Download R1 artifact from build run
+        uses: actions/download-artifact@v4
+        with:
+          name: rehearsal-r1
+          path: r1
+          run-id: ${{ inputs.build_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Run 6F closure/concurrent rig
+        shell: pwsh
+        run: |
+          $setup = Get-ChildItem 'r1/*-setup.exe' | Select-Object -First 1
+          if (-not $setup) { Write-Host '::error::R1 setup exe not found in artifact'; exit 1 }
+          Write-Host "R1 installer: $($setup.FullName)"
+          & pwsh -NoProfile -File rehearsal/rig-6f-closure.ps1 -SetupExe $setup.FullName -EvidenceDir (Join-Path $env:RUNNER_TEMP 'closure-evidence')
+          exit $LASTEXITCODE
+
+      - name: Upload closure evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: closure-evidence
+          path: ${{ runner.temp }}/closure-evidence
+          if-no-files-found: warn
+
+      - name: Uninstall the test install
+        if: always()
+        shell: pwsh
+        run: |
+          Get-Process 'nexora-browser' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+          Start-Sleep 2
+          $uninstaller = Join-Path $env:LOCALAPPDATA 'NEXORA Browser\uninstall.exe'
+          if (Test-Path $uninstaller) {
+            Start-Process $uninstaller -ArgumentList '/S' -Wait | Out-Null
+            Start-Sleep 3
+            Write-Host 'test install removed'
+          }
