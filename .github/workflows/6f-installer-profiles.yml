@@ -94,6 +94,7 @@ jobs:
         shell: pwsh
         run: |
           Get-Process 'nexora-browser' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+          try { Stop-ScheduledTask -TaskName 'S6FLockHelper' -ErrorAction SilentlyContinue; Unregister-ScheduledTask -TaskName 'S6FLockHelper' -Confirm:$false -ErrorAction SilentlyContinue } catch {}
           Start-Sleep 2
           $exe = Join-Path $env:LOCALAPPDATA 'NEXORA Browser\nexora-browser.exe'
           if (Test-Path $exe) { & icacls $exe /remove:d "$($env:USERNAME)" | Out-Null }

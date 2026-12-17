@@ -609,6 +609,10 @@ function Watch-Install($label, $mode, $timeoutSec, $confirmElement) {
       if (-not $isApp -and -not $isInstaller) { continue }
       $seenNow[$p.Id] = $true
       if ($isApp) { $appCount++ } else { $installerCount++ }
+      if ($tracked.ContainsKey($p.Id) -and $tracked[$p.Id].kind -eq 'installer' -and
+          ($tracked[$p.Id].path -like '*ntdll.dll' -or -not $tracked[$p.Id].path)) {
+        try { $realPath = $p.MainModule.FileName; if ($realPath -notlike '*ntdll.dll') { $tracked[$p.Id].path = $realPath; Note "watch[$label] installer pid=$($p.Id) path resolved: $realPath" } } catch {}
+      }
       if (-not $tracked.ContainsKey($p.Id)) {
         $path = $null
         try { $path = $p.MainModule.FileName } catch {}
@@ -682,7 +686,7 @@ function Watch-Install($label, $mode, $timeoutSec, $confirmElement) {
     if ($mode -eq 'failure' -and $installerSeen -and
         ((Get-Date) - $lastDialogCheck).TotalMilliseconds -gt 1000) {
       $lastDialogCheck = Get-Date
-      foreach ($btn in @('Abort', 'OK')) {
+      foreach ($btn in @('Abort', 'Close', 'Finish', 'OK')) {
         $found = [WinEnum]::FindDialogWithButton($btn)
         if (-not $found) { continue }
         $parts = $found -split '\|', 4
@@ -1063,11 +1067,25 @@ function Wait-ProfileStopped($profileId, $label) {
   Fail "${label}: profile did not stop within 120s"
 }
 
+function Minimize-HostConsole {
+  # The runner host console sits over the desktop and hides installer
+  # dialogs in screenshots; minimize it (evidence hygiene only).
+  try {
+    foreach ($w in [WinEnum]::TopWindows()) {
+      if ($w.Class -match 'CASCADIA|PseudoConsole|ConsoleWindowClass') {
+        [Win32]::ShowWindow([IntPtr]$w.Hwnd, 6) | Out-Null
+        Note "minimized runner host console window (hwnd=$($w.Hwnd))"
+      }
+    }
+  } catch { Note "host console minimize failed: $($_.Exception.Message)" }
+}
+
 # ================= main =================
 $script:exeLock = $null
 $script:aclApplied = $false
 try {
   Note "scenario: $Scenario"
+  Minimize-HostConsole
   Note "evidence dir: $ev"
   Note "setup exe: $SetupExe"
   if (-not (Test-Path $SetupExe)) { Fail "R1 setup exe not found: $SetupExe" }
@@ -1423,7 +1441,7 @@ try {
 
   if ($Scenario -in @('fail-exe-lock', 'fail-exe-acl')) {
     $mechanism = if ($Scenario -eq 'fail-exe-lock') {
-      'separate helper process holds the installed exe open with FileShare.Read (denies write/delete sharing) and refuses close/query-end-session - genuine OS sharing lock'
+      'SYSTEM helper process (scheduled task) holds the installed exe open with FileShare.Read (denies write/delete sharing) and refuses close/query-end-session - genuine OS sharing lock the per-user installer cannot kill away'
     } else {
       'NTFS granular deny ACL (write-data/append/delete/write-attributes) for the current user on the installed exe (icacls /deny) - genuine OS ACL; read/execute still allowed'
     }
@@ -1460,12 +1478,21 @@ $form.Text = 'S6F lock helper'
 Set-Content $Signal $PID
 [System.Windows.Forms.Application]::Run($form)
 '@ | Set-Content $helperScript
-        $helper = Start-Process pwsh -ArgumentList '-NoProfile', '-File', $helperScript, '-Exe', $exe, '-Signal', $signal -PassThru
-        $script:lockHelperPid = $helper.Id
+        # Run the helper as SYSTEM via a scheduled task: the
+        # per-user installer cannot terminate a SYSTEM process, so
+        # Restart Manager cannot simply kill the locker (it did kill
+        # a same-user helper in run 50155527860 and then succeeded).
+        $pwshPath = (Get-Command pwsh).Source
+        $action = New-ScheduledTaskAction -Execute $pwshPath -Argument "-NoProfile -File `"$helperScript`" -Exe `"$exe`" -Signal `"$signal`""
+        $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -RunLevel Highest
+        Register-ScheduledTask -TaskName 'S6FLockHelper' -Action $action -Principal $principal -Force | Out-Null
+        Start-ScheduledTask -TaskName 'S6FLockHelper'
+        Note 'lock helper started as SYSTEM via scheduled task S6FLockHelper'
         $deadline = (Get-Date).AddSeconds(60)
         while (-not (Test-Path $signal) -and (Get-Date) -lt $deadline) { Start-Sleep 1 }
         if (-not (Test-Path $signal)) { Fail 'lock helper did not acquire the exe sharing lock' }
-        Note "exe sharing lock held by helper pid=$($helper.Id) (FileShare.Read: others may read/execute, not write/delete; helper refuses close/query-end-session)"
+        $script:lockHelperPid = [int](Get-Content $signal -Raw)
+        Note "exe sharing lock held by SYSTEM helper pid=$($script:lockHelperPid) (FileShare.Read: others may read/execute, not write/delete; helper refuses close/query-end-session)"
       } else {
         $out = & icacls $exe /deny "$($env:USERNAME):(WD,AD,DE,WA,WEA)" 2>&1
         Note "icacls deny output: $out"
@@ -1548,7 +1575,7 @@ Set-Content $Signal $PID
     }
 
     Run-Phase '7-remove-blocker-retry' {
-      if ($script:lockHelperPid) { Stop-Process -Id $script:lockHelperPid -Force -ErrorAction SilentlyContinue; Note "exe sharing lock released (helper pid=$($script:lockHelperPid) stopped)"; $script:lockHelperPid = $null; Start-Sleep 2 }
+      if ($script:lockHelperPid) { try { Stop-ScheduledTask -TaskName 'S6FLockHelper' -ErrorAction SilentlyContinue } catch {}; Stop-Process -Id $script:lockHelperPid -Force -ErrorAction SilentlyContinue; Note "exe sharing lock released (SYSTEM helper pid=$($script:lockHelperPid) stopped)"; $script:lockHelperPid = $null; Start-Sleep 2 }
       if ($script:aclApplied) {
         $out = & icacls $exe /remove:d "$($env:USERNAME)" 2>&1
         Note "icacls remove-deny output: $out"
@@ -1723,7 +1750,7 @@ Set-Content $Signal $PID
   } catch {}
   # Cleanup only after failure is recorded: release induced blockers
   # so the workflow uninstall can proceed; stop the app.
-  try { if ($script:lockHelperPid) { Stop-Process -Id $script:lockHelperPid -Force -ErrorAction SilentlyContinue } } catch {}
+  try { Stop-ScheduledTask -TaskName 'S6FLockHelper' -ErrorAction SilentlyContinue } catch {}; try { if ($script:lockHelperPid) { Stop-Process -Id $script:lockHelperPid -Force -ErrorAction SilentlyContinue } } catch {}
   try { if ($script:aclApplied) { & icacls $exe /remove:d "$($env:USERNAME)" | Out-Null; $script:aclApplied = $false } } catch {}
   Force-Stop-App 'failure cleanup'
 } finally {
