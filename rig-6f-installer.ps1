@@ -588,6 +588,7 @@ function Watch-Install($label, $mode, $timeoutSec, $confirmElement) {
   $installerSeen = $false; $installerGoneMs = $null
   $healthR2Ms = $null; $healthR1AfterMs = $null
   $dialogHandled = $false; $dialogInfo = $null
+  $script:ignoredDialogs = @{}; $script:handledDialogs = @{}
   $killed = @()
   $exeVersionLog = @(); $lastExeVersion = '__init__'
   $lastHealthCheck = [DateTime]::MinValue
@@ -674,23 +675,36 @@ function Watch-Install($label, $mode, $timeoutSec, $confirmElement) {
         Note "watch[$label] +${nowMs}ms health reports $R1Version again after app exit"
       }
     }
-    # NSIS error dialog (failure modes): screenshot, record text, Abort.
-    if ($mode -eq 'failure' -and -not $dialogHandled -and $installerSeen -and
+    # NSIS error dialog (failure modes): only dialogs owned by a
+    # tracked installer process count (a stray Windows dialog, e.g.
+    # the runner's paging-file notice, must not consume handling).
+    # Screenshot, record text, click Abort (genuine user choice).
+    if ($mode -eq 'failure' -and $installerSeen -and
         ((Get-Date) - $lastDialogCheck).TotalMilliseconds -gt 1000) {
       $lastDialogCheck = Get-Date
       foreach ($btn in @('Abort', 'OK')) {
         $found = [WinEnum]::FindDialogWithButton($btn)
-        if ($found) {
-          $parts = $found -split '\|', 4
-          $dialogInfo = [ordered]@{ ms = $nowMs; hwnd = $parts[0]; pid = [int]$parts[1]; title = $parts[2]; button = $btn; texts = [WinEnum]::DialogTexts([int64]$parts[0]) }
-          $events += [ordered]@{ ms = $nowMs; event = 'installer-dialog'; title = $parts[2]; pid = [int]$parts[1]; button = $btn; texts = $dialogInfo.texts }
-          Note "watch[$label] +${nowMs}ms installer dialog: title='$($parts[2])' pid=$($parts[1]) texts: $($dialogInfo.texts)"
-          Save-Shot "ui-$label-installer-dialog.png"
-          [WinEnum]::ClickButton([int64]$parts[3])
-          Note "watch[$label] clicked '$btn' on the installer dialog (genuine user choice to stop the failed install)"
-          $dialogHandled = $true
-          break
+        if (-not $found) { continue }
+        $parts = $found -split '\|', 4
+        $dlgPid = [int]$parts[1]
+        if (-not $tracked.ContainsKey($dlgPid) -or $tracked[$dlgPid].kind -ne 'installer') {
+          if (-not $script:ignoredDialogs.ContainsKey($parts[0])) {
+            $script:ignoredDialogs[$parts[0]] = $true
+            Note "watch[$label] ignoring non-installer dialog title='$($parts[2])' pid=$dlgPid"
+          }
+          continue
         }
+        if ($script:handledDialogs.ContainsKey($parts[0])) { continue }
+        $script:handledDialogs[$parts[0]] = $true
+        $dialogInfo = [ordered]@{ ms = $nowMs; hwnd = $parts[0]; pid = $dlgPid; title = $parts[2]; button = $btn; texts = [WinEnum]::DialogTexts([int64]$parts[0]) }
+        $events += [ordered]@{ ms = $nowMs; event = 'installer-dialog'; title = $parts[2]; pid = $dlgPid; button = $btn; texts = $dialogInfo.texts }
+        Note "watch[$label] +${nowMs}ms installer dialog: title='$($parts[2])' pid=$dlgPid texts: $($dialogInfo.texts)"
+        try { [Win32]::ShowWindow([IntPtr][int64]$parts[0], 5) | Out-Null; [Win32]::SetForegroundWindow([IntPtr][int64]$parts[0]) | Out-Null; Start-Sleep -Milliseconds 600 } catch {}
+        Save-Shot "ui-$label-installer-dialog.png"
+        [WinEnum]::ClickButton([int64]$parts[3])
+        Note "watch[$label] clicked '$btn' on the installer dialog (genuine user choice to stop the failed install)"
+        $dialogHandled = $true
+        break
       }
     }
     if ($confirmElement -and -not $confirmClicked) {
@@ -1409,19 +1423,51 @@ try {
 
   if ($Scenario -in @('fail-exe-lock', 'fail-exe-acl')) {
     $mechanism = if ($Scenario -eq 'fail-exe-lock') {
-      'rig holds the installed exe open with FileShare.Read (denies write/delete sharing) - genuine OS sharing lock'
+      'separate helper process holds the installed exe open with FileShare.Read (denies write/delete sharing) and refuses close/query-end-session - genuine OS sharing lock'
     } else {
-      'NTFS deny-write/delete ACL for the current user on the installed exe (icacls /deny) - genuine OS ACL'
+      'NTFS granular deny ACL (write-data/append/delete/write-attributes) for the current user on the installed exe (icacls /deny) - genuine OS ACL; read/execute still allowed'
     }
     $script:summary.observations['induced_failure_mechanism'] = $mechanism
     Run-Phase '4-arm-blocker' {
       Note "induced failure mechanism: $mechanism"
       $script:exeHashBeforeBlock = Get-ExeHash
       if ($Scenario -eq 'fail-exe-lock') {
-        $script:exeLock = [System.IO.File]::Open($exe, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
-        Note 'exe sharing lock acquired (FileShare.Read: others may read/execute, not write/delete)'
+        # The lock is held by a separate helper process with a window
+        # that refuses close/query-end-session, so the installer's
+        # Restart Manager cannot simply close the locker (an in-rig
+        # lock got the rig itself terminated in run 50153656010).
+        $helperScript = Join-Path $env:RUNNER_TEMP 's6f-lock-helper.ps1'
+        $signal = Join-Path $env:RUNNER_TEMP 's6f-lock-held.txt'
+        if (Test-Path $signal) { Remove-Item $signal -Force }
+        @'
+param([string]$Exe, [string]$Signal)
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -ReferencedAssemblies System.Windows.Forms -TypeDefinition @"
+using System;
+using System.Windows.Forms;
+public class LockForm : Form {
+  protected override void WndProc(ref Message m) {
+    if (m.Msg == 0x0011) { m.Result = IntPtr.Zero; return; } // WM_QUERYENDSESSION: refuse
+    if (m.Msg == 0x0010) { return; } // WM_CLOSE: ignore
+    base.WndProc(ref m);
+  }
+  protected override void OnFormClosing(FormClosingEventArgs e) { e.Cancel = true; }
+}
+"@
+$lock = [System.IO.File]::Open($Exe, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
+$form = New-Object LockForm
+$form.Text = 'S6F lock helper'
+Set-Content $Signal $PID
+[System.Windows.Forms.Application]::Run($form)
+'@ | Set-Content $helperScript
+        $helper = Start-Process pwsh -ArgumentList '-NoProfile', '-File', $helperScript, '-Exe', $exe, '-Signal', $signal -PassThru
+        $script:lockHelperPid = $helper.Id
+        $deadline = (Get-Date).AddSeconds(60)
+        while (-not (Test-Path $signal) -and (Get-Date) -lt $deadline) { Start-Sleep 1 }
+        if (-not (Test-Path $signal)) { Fail 'lock helper did not acquire the exe sharing lock' }
+        Note "exe sharing lock held by helper pid=$($helper.Id) (FileShare.Read: others may read/execute, not write/delete; helper refuses close/query-end-session)"
       } else {
-        $out = & icacls $exe /deny "$($env:USERNAME):(W,D)" 2>&1
+        $out = & icacls $exe /deny "$($env:USERNAME):(WD,AD,DE,WA,WEA)" 2>&1
         Note "icacls deny output: $out"
         $script:aclApplied = $true
         $acl = Get-Acl $exe
@@ -1437,6 +1483,11 @@ try {
       $watch = Watch-Install 'blocked' 'failure' 420 $confirmBtn
       $script:summary.observations['watch_blocked'] = $watch
       Save-Shot 'ui-blocked-after-installer.png'
+      if ($script:lockHelperPid) {
+        $helperAlive = [bool](Get-Process -Id $script:lockHelperPid -ErrorAction SilentlyContinue)
+        Note "blocked: lock helper pid=$($script:lockHelperPid) alive after installer: $helperAlive"
+        $script:summary.observations['lock_helper_alive_after_installer'] = $helperAlive
+      }
       $rec = Record-State 'blocked-after'
       Note "blocked outcome: exe=$($rec.exeFileVersion) health=$($rec.health) installerSeen=$($watch.installerSeen) appExitedMs=$($watch.appExitedMs) dialog=$([bool]$watch.dialog)"
       if (-not $watch.installerSeen) { Fail 'blocked: installer process was never observed' }
@@ -1497,7 +1548,7 @@ try {
     }
 
     Run-Phase '7-remove-blocker-retry' {
-      if ($script:exeLock) { $script:exeLock.Dispose(); $script:exeLock = $null; Note 'exe sharing lock released' }
+      if ($script:lockHelperPid) { Stop-Process -Id $script:lockHelperPid -Force -ErrorAction SilentlyContinue; Note "exe sharing lock released (helper pid=$($script:lockHelperPid) stopped)"; $script:lockHelperPid = $null; Start-Sleep 2 }
       if ($script:aclApplied) {
         $out = & icacls $exe /remove:d "$($env:USERNAME)" 2>&1
         Note "icacls remove-deny output: $out"
@@ -1650,7 +1701,11 @@ try {
   }
 
   Run-Phase 'final-quit' {
-    Quit-App-Normal 'final-quit'
+    if (Get-Process 'nexora-browser' -ErrorAction SilentlyContinue) {
+      Quit-App-Normal 'final-quit'
+    } else {
+      Note 'final-quit: app already quit (inventory phase); nothing to close'
+    }
     Record-State 'final' | Out-Null
   }
 
@@ -1668,7 +1723,7 @@ try {
   } catch {}
   # Cleanup only after failure is recorded: release induced blockers
   # so the workflow uninstall can proceed; stop the app.
-  try { if ($script:exeLock) { $script:exeLock.Dispose(); $script:exeLock = $null } } catch {}
+  try { if ($script:lockHelperPid) { Stop-Process -Id $script:lockHelperPid -Force -ErrorAction SilentlyContinue } } catch {}
   try { if ($script:aclApplied) { & icacls $exe /remove:d "$($env:USERNAME)" | Out-Null; $script:aclApplied = $false } } catch {}
   Force-Stop-App 'failure cleanup'
 } finally {
