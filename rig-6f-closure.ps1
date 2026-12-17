@@ -55,7 +55,7 @@ $script:summary = [ordered]@{
   rig = 'stage6f-closure-concurrent'; r1 = $R1Version; r2 = $R2Version
   started_at = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
   result = 'running'; error = $null; scenarios = @(); hashes = [ordered]@{}
-  timeline_events = @(); labels = @()
+  timeline_events = @(); labels = @(); defects = @()
 }
 function Note($msg) {
   $line = "[$(Get-Date -Format HH:mm:ss.fff)] $msg"
@@ -486,8 +486,11 @@ function Relaunch-App($label, $expectVersion, $healthSeconds = 90) {
     if (((Get-Date) - $lastDiag).TotalSeconds -gt 30) {
       $lastDiag = Get-Date
       $appProcs = @(Get-Process 'nexora-browser' -ErrorAction SilentlyContinue).Count
-      $listen = @(Get-NetTCPConnection -LocalPort 40325 -State Listen -ErrorAction SilentlyContinue).Count
-      Note "${label}: health not answering yet (app processes=$appProcs, port 40325 listeners=$listen)"
+      $conns = @(Get-NetTCPConnection -LocalPort 40325 -State Listen -ErrorAction SilentlyContinue)
+      $owners = @($conns | ForEach-Object { $op = Get-Process -Id $_.OwningProcess -ErrorAction SilentlyContinue; "$($_.OwningProcess)/$(if ($op) { $op.ProcessName } else { '?' })" })
+      $rawErr = ''
+      try { Invoke-WebRequest 'http://127.0.0.1:40325/health' -TimeoutSec 3 | Out-Null } catch { $rawErr = $_.Exception.Message }
+      Note "${label}: health not answering yet (app processes=$appProcs, port 40325 listeners=$($conns.Count) owners=[$($owners -join ',')], raw error: $rawErr)"
       Save-Shot "diag-health-$label.png"
     }
     Start-Sleep 2
@@ -1075,7 +1078,38 @@ try {
     }
     if ((Get-ExeVersion) -ne $R1Version) { Fail 'ordinary restart installed the staged update' }
     Assert-AppStaged 'ordinary-restart-after-quit' $true | Out-Null
-    Relaunch-App 'ordinary-restart-relaunch' $R1Version 300
+    try {
+      Relaunch-App 'ordinary-restart-relaunch' $R1Version 120
+    } catch {
+      # Reproduced twice (runs 50154913043, 50156499977): ordinary
+      # quit leaves local profile browsers orphaned, relaunch UI is
+      # alive but the local API/health never answers and the UI
+      # reports Running 0 while the browsers still hold their
+      # profiles. Record as a defect, recover by closing the
+      # orphaned browser windows as a person would (WM_CLOSE, no
+      # rig force-kill), and continue so 6F.6 still gets evidence.
+      $defect = "DEFECT ordinary-restart-active-profiles: $($_.Exception.Message); profile browsers survived quit and UI reported them stopped"
+      Note $defect
+      $script:summary.defects += $defect
+      Save-Shot 'defect-ordinary-restart-health.png'
+      Dump-Tree 'uia-defect-ordinary-restart.txt'
+      foreach ($l in $launched) {
+        $proc = Get-Process -Id $l.pid -ErrorAction SilentlyContinue
+        if ($proc) { Note "recovery: closing orphaned profile window $($l.name) pid $($l.pid) via CloseMainWindow"; $proc.CloseMainWindow() | Out-Null }
+      }
+      Wait-ProfilesGone $launched 60 'defect-recovery-orphans-closed' | Out-Null
+      $h = Wait-Health 60
+      if (-not $h) {
+        Note 'recovery: health still dead after orphans closed; quitting and relaunching the app'
+        Quit-App-Normal 'defect-recovery-quit' | Out-Null
+        Relaunch-App 'defect-recovery-relaunch' $R1Version 120
+      } else {
+        Note "recovery: health answered after orphans closed (version $($h.version))"
+        if (-not (Activate-App)) { Fail 'could not activate app window after defect recovery' }
+        if (-not (Wait-Gate 300)) { Fail 'main UI did not return after defect recovery' }
+        Dismiss-WhatsNew
+      }
+    }
     if (Dismiss-UpdatePromptLater 'ordinary-restart') { Fail 'update prompt re-asked after ordinary restart (deferral lost)' }
     $runningAfter = Get-RunningProfiles
     Note "running profiles after relaunch: $($runningAfter.Count)"
@@ -1311,8 +1345,13 @@ try {
     Note 'R2 verified, data preserved, ordinary quit clean'
   }
 
-  $script:summary.result = 'pass'
-  Note "6F.6 + 6F.7 CLOSURE/CONCURRENT: ALL SCENARIOS PASSED"
+  if ($script:summary.defects.Count -gt 0) {
+    $script:summary.result = 'defect-found'
+    Note "6F.6 + 6F.7 CLOSURE/CONCURRENT: COMPLETED WITH $($script:summary.defects.Count) DEFECT(S) RECORDED"
+  } else {
+    $script:summary.result = 'pass'
+    Note "6F.6 + 6F.7 CLOSURE/CONCURRENT: ALL SCENARIOS PASSED"
+  }
 } catch {
   $script:summary.result = 'fail'
   $script:summary.error = "$($_.Exception.Message)"
