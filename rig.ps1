@@ -823,7 +823,12 @@ try {
     Note "phase5: exe FileVersion $fv"
     if ($fv -ne $R2Version) { Fail "phase5: exe FileVersion $fv, expected $R2Version" }
     if (-not (Activate-App)) { Fail 'phase5: could not activate the app window' }
-    if (-not (Wait-Gate 600)) { Save-Shot 'fail-phase5-gate.png'; Fail 'phase5: main UI did not appear on R2' }
+    $gateOk = $false
+    for ($try = 0; $try -lt 6 -and -not $gateOk; $try++) {
+      Dismiss-WhatsNew
+      $gateOk = Wait-Gate 60
+    }
+    if (-not $gateOk) { Save-Shot 'fail-phase5-gate.png'; Dump-Tree 'uia-phase5-gate-fail.txt'; Fail 'phase5: main UI did not appear on R2' }
     Dismiss-WhatsNew
     Dismiss-UpdatePromptIfPresent 'phase5' | Out-Null
 
