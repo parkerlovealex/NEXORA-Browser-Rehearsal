@@ -28,12 +28,16 @@ on:
       app_sha:
         description: 'Exact parkerlovealex/NEXORA-Browser commit to build R1 from'
         required: true
-        default: '2d486bfd5a5c627fe4f9e54c0e52173b70c421c8'
+        default: '99df27260c7f533a8c281cc34fae38b8092fc572'
         type: string
       build_run_id:
         description: 'Optional: reuse the 6f-r1-local artifact from this earlier run instead of rebuilding'
         required: false
         default: ''
+        type: string
+      r3_run_id:
+        description: 'Run ID holding the rehearsal-r3 artifact (genuine signed 2.3.2 for C3 s15)'
+        required: true
         type: string
 
 permissions:
@@ -326,6 +330,14 @@ jobs:
           run-id: ${{ inputs.build_run_id }}
           github-token: ${{ github.token }}
 
+      - name: Download R3 (2.3.2) artifact from rehearsal build run
+        uses: actions/download-artifact@v4
+        with:
+          name: rehearsal-r3
+          path: r3
+          run-id: ${{ inputs.r3_run_id }}
+          github-token: ${{ github.token }}
+
       - name: Fetch genuine R2 package + latest.json from the rehearsal release (read-only)
         shell: bash
         env:
@@ -363,6 +375,8 @@ jobs:
             -SetupExe $setup.FullName `
             -R2Package (Resolve-Path 'r2/r2-setup.exe').Path `
             -R2LatestJson (Resolve-Path 'r2/latest.json').Path `
+            -R3Package (Get-ChildItem 'r3/*-setup.exe' | Select-Object -First 1).FullName `
+            -R3Sig (Get-ChildItem 'r3/*-setup.exe.sig' | Select-Object -First 1).FullName `
             -ServerScript (Resolve-Path 'rehearsal/rig-6f-server.py').Path `
             -EvidenceDir (Join-Path $env:RUNNER_TEMP '6f-downloads-evidence')
           exit $LASTEXITCODE

@@ -25,6 +25,9 @@ Modes (control JSON: {"mode": ..., "manifest_delay_s": n,
                      server, or closes the app, mid-transfer)
   oversized          manifest version 2.3.2, Content-Length 600 MiB,
                      zero bytes dripped until the client aborts
+  good232            genuine signed 2.3.2 package (R3 rehearsal
+                     build) + its genuine signature: the valid
+                     replacement for the C3 supersede scenario
 
 Every request is appended to the log file as one JSON object with
 timestamps, mode, bytes sent and the peak concurrent manifest
@@ -61,8 +64,9 @@ def control():
 
 
 def manifest(mode, signature):
-    version = {"none": "2.3.0", "oversized": "2.3.2"}.get(mode, "2.3.1")
-    sig = signature
+    version = {"none": "2.3.0", "oversized": "2.3.2",
+               "good232": "2.3.2"}.get(mode, "2.3.1")
+    sig = ARGS.signature232 if mode == "good232" else signature
     if mode == "badsig":
         # Corrupt the signature while keeping it valid base64 text:
         # flip one character well inside the payload.
@@ -135,7 +139,7 @@ class Handler(BaseHTTPRequestHandler):
                 STATE["manifest_inflight"] -= 1
 
     def serve_package(self, ctl, mode):
-        data = ARGS.package_bytes
+        data = ARGS.package232_bytes if mode == "good232" else ARGS.package_bytes
         with LOCK:
             STATE["package_requests"] += 1
             req = STATE["package_requests"]
@@ -247,12 +251,18 @@ def main():
     ap.add_argument("--package", required=True)
     ap.add_argument("--latest-json", required=True,
                     help="genuine R2 latest.json (signature source)")
+    ap.add_argument("--package232", required=True,
+                    help="genuine signed 2.3.2 (R3) setup exe")
+    ap.add_argument("--sig232", required=True,
+                    help="R3 updater signature file (.sig)")
     ap.add_argument("--control", required=True)
     ap.add_argument("--log", required=True)
     ARGS = ap.parse_args()
     ARGS.package_bytes = Path(ARGS.package).read_bytes()
     doc = json.loads(Path(ARGS.latest_json).read_text(encoding="utf-8"))
     ARGS.signature = doc["platforms"]["windows-x86_64-nsis"]["signature"]
+    ARGS.package232_bytes = Path(ARGS.package232).read_bytes()
+    ARGS.signature232 = Path(ARGS.sig232).read_text(encoding="utf-8").strip()
     Path(ARGS.log).touch(exist_ok=True)  # append across rig restarts
     server = ThreadingHTTPServer(("127.0.0.1", ARGS.port), Handler)
     server.daemon_threads = True

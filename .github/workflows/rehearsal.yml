@@ -22,7 +22,8 @@
 #   * R2 is published only as this repo's own latest release.
 # Production releases, tags and the production workflow are untouched.
 #
-# Jobs: build (R1 2.3.0 + R2 2.3.1, windows) -> publish-r2 (this
+# Jobs: build (R1 2.3.0 + R2 2.3.1 + R3 2.3.2 artifact-only,
+# windows) -> publish-r2 (this
 # repo's v2.3.1-rehearsal release, NOT a prerelease, so the updater's
 # releases/latest/download/latest.json resolves to it) -> rehearsal
 # (install R1 on a fresh runner, run rig.ps1 against the live
@@ -40,7 +41,7 @@ on:
       app_sha:
         description: 'Exact parkerlovealex/NEXORA-Browser commit to build R1/R2 from'
         required: true
-        default: '2d486bfd5a5c627fe4f9e54c0e52173b70c421c8'
+        default: '99df27260c7f533a8c281cc34fae38b8092fc572'
         type: string
 
 permissions:
@@ -70,6 +71,11 @@ jobs:
             version: '2.3.0'
           - id: r2
             version: '2.3.1'
+          # R3 2.3.2: artifact only, never published as a release.
+          # The C3 downloads rig serves it as the genuine signed
+          # replacement package for the supersede scenario.
+          - id: r3
+            version: '2.3.2'
     steps:
       - name: Checkout rehearsal repo (scripts)
         uses: actions/checkout@v4

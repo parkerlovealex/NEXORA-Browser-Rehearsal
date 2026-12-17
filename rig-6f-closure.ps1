@@ -25,15 +25,22 @@
 #   6F.7 reset attempt while staged: Delete-all-data dialog opened
 #        and cancelled; profiles/staged/catalog intact (reset is
 #        never completed; transition overlap is labelled, not faked)
-#   6F.7 ordinary restart with active profiles (quit + relaunch,
-#        no install, staged/deferred intact)
-#   6F.6 profile refusing to close (suspended tree): Restart now
-#        must abort honestly, no installer, staged preserved, no
-#        forced termination by the app; resume = unblock, retry path
-#   6F.6 several profiles open + double Restart now clicks: single
-#        install, profile processes gone before the installer
-#        process appears (250 ms timeline), R2 running, catalog
-#        staged state untouched by the app install
+#   C2 ordinary quit with 2 local profiles: confirmation names
+#        them; Cancel leaves everything untouched; confirm closes
+#        them gracefully, app exits, relaunch Running 0 + health
+#        immediate, no install, staged/deferred intact
+#   C2 quit with a refusing profile (suspended tree): abort toast
+#        only after QUIT_WAIT, app + browser alive, launch refused
+#        during the closure and allowed after the abort; resume,
+#        quit again succeeds
+#   C1 profile refusing to close (suspended tree): Restart now
+#        aborts at QUIT_WAIT, no installer, no install_attempt,
+#        staged preserved, browser NOT force-killed, card back to
+#        ready/Restart now; resume, retry installs (next scenario)
+#   C1 several profiles open + double Restart now clicks: single
+#        install, profile processes gone gracefully before the
+#        installer process appears (250 ms timeline), R2 running,
+#        card Up to date, catalog staged state untouched
 #
 # The rig never force-kills a profile browser. Force-stop of the app
 # itself happens only in labelled setup/failure cleanup after the
@@ -504,7 +511,7 @@ function Quit-App-Normal($label) {
   $p = Get-Process 'nexora-browser' -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
   if (-not $p) { Fail "${label}: no app window to quit" }
   $p.CloseMainWindow() | Out-Null
-  $deadline = (Get-Date).AddSeconds(120)
+  $deadline = (Get-Date).AddSeconds(240)
   $confirmSeen = $false
   while ((Get-Date) -lt $deadline) {
     if (-not (Get-Process 'nexora-browser' -ErrorAction SilentlyContinue)) {
@@ -514,15 +521,19 @@ function Quit-App-Normal($label) {
     }
     if (-not $confirmSeen -and (Test-TextPresent 'Quit NEXORA Browser?')) {
       $confirmSeen = $true
-      Note "${label}: quit confirmation presented - accepting Save and quit"
+      Note "${label}: quit confirmation presented - accepting it"
       Save-Shot "ui-quit-confirm-$label.png"
-      try { Click-ButtonAfterText 'Quit NEXORA Browser?' 'Save and quit' 30 | Out-Null } catch { Note "quit confirm click failed: $($_.Exception.Message)" }
+      $accepted = $false
+      foreach ($btn in @('Close and quit', 'Save and quit')) {
+        try { Click-ButtonAfterText 'Quit NEXORA Browser?' $btn 15 | Out-Null; $accepted = $true; Note "${label}: accepted quit via '$btn'"; break } catch {}
+      }
+      if (-not $accepted) { Note "quit confirm click failed: no Close and quit / Save and quit button found" }
     }
     Start-Sleep 2
   }
   Save-Shot "fail-quit-$label.png"
   Dump-Tree "uia-quit-fail-$label.txt"
-  Fail "${label}: app did not exit within 120s of an ordinary quit"
+  Fail "${label}: app did not exit within 240s of an ordinary quit"
 }
 function Relaunch-App($label, $expectVersion, $healthSeconds = 90) {
   Start-Process $exe
@@ -550,6 +561,46 @@ function Relaunch-App($label, $expectVersion, $healthSeconds = 90) {
   if (-not (Wait-Gate 600)) { Save-Shot "fail-gate-$label.png"; Dump-Tree "uia-gate-fail-$label.txt"; Fail "${label}: main UI did not return after relaunch" }
   Dismiss-WhatsNew
   Note "${label}: relaunched, health $expectVersion, main UI present"
+}
+
+
+# ---------- C2 quit helpers ----------
+function Start-Quit($label) {
+  if (-not (Activate-App)) { Fail "${label}: could not activate the app window to quit" }
+  $p = Get-Process 'nexora-browser' -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
+  if (-not $p) { Fail "${label}: no app window to quit" }
+  $p.CloseMainWindow() | Out-Null
+  Note "${label}: ordinary quit requested (window close)"
+}
+function Wait-QuitConfirm($label, $expectNames) {
+  $t = Wait-TextLike 'Quit NEXORA Browser\?' 60
+  if (-not $t) { Save-Shot "fail-quit-confirm-$label.png"; Dump-Tree "uia-quit-confirm-fail-$label.txt"; Fail "${label}: quit confirmation did not appear with local profiles running" }
+  $names = Find-ByNameLike 'S6F Alpha|S6F Bravo|S6F Charlie|Will be closed|closes each one|closes it before'
+  Note "${label}: quit confirmation mentions: [$($names -join ' | ')]"
+  Save-Shot "ui-quit-confirm-$label.png"
+  foreach ($name in $expectNames) {
+    if (($names -join ' ') -notmatch [regex]::Escape($name)) { Fail "${label}: quit confirmation did not name running profile $name" }
+  }
+  return $names
+}
+function Invoke-ApiRaw($method, $path, $body, $timeoutSec = 60) {
+  $headers = @{ Authorization = "Bearer $(Get-ApiToken)" }
+  $params = @{ Method = $method; Uri = "http://127.0.0.1:40325$path"; Headers = $headers; TimeoutSec = $timeoutSec }
+  if ($null -ne $body) { $params.Body = ($body | ConvertTo-Json -Depth 30); $params.ContentType = 'application/json' }
+  try {
+    $resp = Invoke-WebRequest @params -SkipHttpErrorCheck
+    return [ordered]@{ status = [int]$resp.StatusCode; content = "$($resp.Content)" }
+  } catch {
+    return [ordered]@{ status = 0; content = "$($_.Exception.Message)" }
+  }
+}
+function Wait-AppGone($label, $timeoutSec) {
+  $deadline = (Get-Date).AddSeconds($timeoutSec)
+  while ((Get-Date) -lt $deadline) {
+    if (-not (Get-Process 'nexora-browser' -ErrorAction SilentlyContinue)) { Note "${label}: app process exited"; Start-Sleep 2; return $true }
+    Start-Sleep 2
+  }
+  return $false
 }
 
 # ---------- staging / catalog state (read-only; rig never writes) ----------
@@ -1109,74 +1160,154 @@ try {
     Label 'reset attempt while staged: dialog presented, cancelled, profiles/app-staged/catalog-staged all intact; reset-vs-install-transition overlap NOT directly exercised (transition is brief and modal UI blocks navigation; mutual exclusion rests on the shared migrate lock proven in 6B.1) - labelled NOT VERIFIED for the overlap itself'
   }
 
-  Run-Scenario '6f7-ordinary-restart-active-profiles' 'launch 2 real profile browsers via API; ordinary quit; relaunch; no install' {
+  Run-Scenario 'c2-quit-confirm-cancel-confirm-relaunch' 'C2: 2 local profiles running; ordinary quit confirmation names them; Cancel leaves app+browsers untouched; confirm closes gracefully, app exits, relaunch Running 0 + health immediate, no install' {
     $launched = @()
     foreach ($name in @('S6F Alpha', 'S6F Bravo')) { $launched += Launch-Profile $name }
     $running = Get-RunningProfiles
     Note "running profiles before ordinary quit: $($running.Count)"
-    if ($running.Count -lt 2) { Fail 'fewer than 2 profiles running before ordinary restart' }
+    if ($running.Count -lt 2) { Fail 'fewer than 2 profiles running before C2 quit' }
     Save-Shot 'ui-15-profiles-running.png'
-    $confirm = Quit-App-Normal 'ordinary-restart-quit'
-    Label "ordinary quit with 2 active local profiles: quit confirmation presented=$confirm (no team/synced/protected profiles in rig, so team-session confirmation not presented)"
-    $gone = Wait-ProfilesGone $launched 20 'after-ordinary-quit'
-    if (-not $gone) {
-      Label 'profile browsers survived the app quit; stopping them through the app API after relaunch (app stop, not rig force-kill)'
-    } else {
-      Note 'profile browser processes ended with the ordinary quit (no rig kill)'
+    # Cancel path: confirmation names both, Cancel = untouched.
+    Start-Quit 'c2-quit-cancel'
+    Wait-QuitConfirm 'c2-quit-cancel' @('S6F Alpha', 'S6F Bravo') | Out-Null
+    Click-ButtonAfterText 'Quit NEXORA Browser?' 'Cancel' 60 | Out-Null
+    Start-Sleep 3
+    if (Test-TextPresent 'Quit NEXORA Browser?') { Fail 'quit confirmation did not close on Cancel' }
+    if (-not (Get-Process 'nexora-browser' -ErrorAction SilentlyContinue)) { Fail 'app exited although quit was cancelled' }
+    foreach ($l in $launched) {
+      if (-not (Get-Process -Id $l.pid -ErrorAction SilentlyContinue)) { Fail "profile $($l.name) was closed although quit was cancelled" }
     }
-    if ((Get-ExeVersion) -ne $R1Version) { Fail 'ordinary restart installed the staged update' }
-    Assert-AppStaged 'ordinary-restart-after-quit' $true | Out-Null
-    try {
-      Relaunch-App 'ordinary-restart-relaunch' $R1Version 120
-    } catch {
-      # Reproduced twice (runs 50154913043, 50156499977): ordinary
-      # quit leaves local profile browsers orphaned, relaunch UI is
-      # alive but the local API/health never answers and the UI
-      # reports Running 0 while the browsers still hold their
-      # profiles. Record as a defect, recover by closing the
-      # orphaned browser windows as a person would (WM_CLOSE, no
-      # rig force-kill), and continue so 6F.6 still gets evidence.
-      $defect = "DEFECT ordinary-restart-active-profiles: $($_.Exception.Message); profile browsers survived quit and UI reported them stopped"
-      Note $defect
-      $script:summary.defects += $defect
-      Save-Shot 'defect-ordinary-restart-health.png'
-      Dump-Tree 'uia-defect-ordinary-restart.txt'
-      foreach ($l in $launched) {
-        $proc = Get-Process -Id $l.pid -ErrorAction SilentlyContinue
-        if ($proc) { Note "recovery: closing orphaned profile window $($l.name) pid $($l.pid) via CloseMainWindow"; $proc.CloseMainWindow() | Out-Null }
-      }
-      Wait-ProfilesGone $launched 60 'defect-recovery-orphans-closed' | Out-Null
-      $h = Wait-Health 60
-      if (-not $h) {
-        Note 'recovery: health still dead after orphans closed; quitting and relaunching the app'
-        Quit-App-Normal 'defect-recovery-quit' | Out-Null
-        Relaunch-App 'defect-recovery-relaunch' $R1Version 120
-      } else {
-        Note "recovery: health answered after orphans closed (version $($h.version))"
-        if (-not (Activate-App)) { Fail 'could not activate app window after defect recovery' }
-        if (-not (Wait-Gate 300)) { Fail 'main UI did not return after defect recovery' }
-        Dismiss-WhatsNew
-      }
-    }
-    if (Dismiss-UpdatePromptLater 'ordinary-restart') { Fail 'update prompt re-asked after ordinary restart (deferral lost)' }
+    $h = Get-Health
+    if (-not $h -or $h.version -ne $R1Version) { Fail 'health not answering R1 after cancelled quit' }
+    if ((Get-RunningProfiles).Count -lt 2) { Fail 'running profiles dropped after cancelled quit' }
+    Assert-AppStaged 'c2-after-cancel' $true | Out-Null
+    Save-Shot 'ui-15b-quit-cancelled-untouched.png'
+    Label 'C2 cancel: quit confirmation named both local profiles; Cancel left app, both browsers, health and staged/deferred untouched'
+    # Confirm path: graceful close, app exits, nothing installs.
+    Start-Quit 'c2-quit-confirm'
+    Wait-QuitConfirm 'c2-quit-confirm' @('S6F Alpha', 'S6F Bravo') | Out-Null
+    $tConfirm = Get-Date
+    Click-ButtonAfterText 'Quit NEXORA Browser?' 'Close and quit' 60 | Out-Null
+    if (-not (Wait-AppGone 'c2-quit-confirm' 180)) { Save-Shot 'fail-c2-quit-confirm.png'; Fail 'app did not exit after confirmed quit with local profiles' }
+    $quitSecs = [math]::Round(((Get-Date) - $tConfirm).TotalSeconds, 1)
+    $gone = Wait-ProfilesGone $launched 30 'c2-after-confirmed-quit'
+    if (-not $gone) { Fail 'profile browsers survived the confirmed quit (orphaned)' }
+    Note "C2 confirm: app exited ${quitSecs}s after confirmation; both profile browsers gone gracefully (no rig kill)"
+    if ((Get-ExeVersion) -ne $R1Version) { Fail 'confirmed quit installed the staged update' }
+    Assert-AppStaged 'c2-after-quit' $true | Out-Null
+    # Relaunch: health immediate, Running 0, no re-ask.
+    $tLaunch = Get-Date
+    Start-Process $exe
+    $h = Wait-Health 60
+    $healthSecs = [math]::Round(((Get-Date) - $tLaunch).TotalSeconds, 1)
+    if (-not $h) { Fail 'health did not answer within 60s of relaunch after C2 quit' }
+    Note "C2 relaunch: /health answered in ${healthSecs}s (version $($h.version))"
+    if ($healthSecs -gt 45) { Fail "health took ${healthSecs}s after relaunch - not immediate" }
+    if ($h.version -ne $R1Version) { Fail "health version $($h.version) after relaunch, expected $R1Version" }
+    if (-not (Activate-App)) { Fail 'could not activate app window after C2 relaunch' }
+    if (-not (Wait-Gate 600)) { Save-Shot 'fail-c2-relaunch-gate.png'; Fail 'main UI did not return after C2 relaunch' }
+    Dismiss-WhatsNew
+    if (Dismiss-UpdatePromptLater 'c2-relaunch') { Fail 'update prompt re-asked after C2 quit/relaunch (deferral lost)' }
     $runningAfter = Get-RunningProfiles
-    Note "running profiles after relaunch: $($runningAfter.Count)"
-    if ($runningAfter.Count -gt 0) {
-      foreach ($r in $runningAfter) {
-        $rid = if ($r.profile_id) { $r.profile_id } else { $r.id }
-        Note "stopping survivor profile via API: $rid"
-        try { Invoke-Api 'POST' "/profiles/$rid/stop" @{} 60 | Out-Null } catch { Note "API stop survivor: $($_.Exception.Message)" }
-      }
-      Wait-ProfilesGone $launched 60 'survivors-stopped' | Out-Null
-    }
+    Note "running profiles after C2 relaunch: $($runningAfter.Count)"
+    if ($runningAfter.Count -ne 0) { Fail "Running is $($runningAfter.Count) after relaunch, expected 0" }
     foreach ($name in $script:profileNames) {
-      if (-not (Find-ProfileFile $name)) { Fail "profile $name missing after ordinary restart" }
+      if (-not (Find-ProfileFile $name)) { Fail "profile $name missing after C2 quit/relaunch" }
     }
-    Assert-AppStaged 'ordinary-restart-final' $true | Out-Null
-    Open-UpdatesCard 'ordinary-restart-final'
-    Assert-CatalogStagedUi 'ordinary-restart-final'
-    Save-Shot 'ui-16-after-ordinary-restart.png'
-    Label 'ordinary restart with active profiles: quit+relaunch installed nothing, deferral/staged/catalog intact, profiles preserved'
+    Assert-AppStaged 'c2-final' $true | Out-Null
+    Open-UpdatesCard 'c2-final'
+    Assert-CatalogStagedUi 'c2-final'
+    Save-Shot 'ui-16-after-c2-quit-relaunch.png'
+    Label "C2 confirm: graceful exit in ${quitSecs}s, relaunch health in ${healthSecs}s, Running 0, staged/deferred/catalog intact, no install, no re-ask"
+  }
+
+  Run-Scenario 'c2-quit-refusing-abort-retry' 'C2: suspended profile tree; quit confirmation names profiles; abort toast only after QUIT_WAIT with app+browser alive; launch refused during closure, allowed after abort; resume then quit succeeds' {
+    $alpha = Launch-Profile 'S6F Alpha'
+    $bravo = Launch-Profile 'S6F Bravo'
+    $launched = @($alpha, $bravo)
+    $tree = Get-ProcessTreePids $alpha.pid
+    Note "suspending S6F Alpha process tree pids: [$($tree -join ', ')] (main pid $($alpha.pid))"
+    Suspend-Tree $tree 'c2-refuse-induce'
+    Start-Sleep 2
+    if (-not (Get-Process -Id $alpha.pid -ErrorAction SilentlyContinue)) { Resume-Tree $tree 'c2-refuse-cleanup'; Fail 'suspended profile vanished before quit (induction failed)' }
+    Label 'C2 refusal induced genuinely: profile browser tree suspended at OS level; it cannot answer any close route. Rig does not kill it.'
+    Save-Shot 'ui-16b-c2-refuse-profiles-running.png'
+    Start-Quit 'c2-refuse-quit'
+    Wait-QuitConfirm 'c2-refuse-quit' @('S6F Alpha', 'S6F Bravo') | Out-Null
+    $tConfirm = Get-Date
+    Click-ButtonAfterText 'Quit NEXORA Browser?' 'Close and quit' 60 | Out-Null
+    Note 'C2 refuse: quit confirmed; closure under way (QUIT_WAIT=120s native bound)'
+    # Launch must be refused while the closure is under way.
+    Start-Sleep 8
+    $charlieId = $script:profileIds['S6F Charlie']
+    $raw = Invoke-ApiRaw 'POST' "/profiles/$charlieId/start" @{} 60
+    Note "C2 refuse: launch attempt during quit closure -> HTTP $($raw.status): $($raw.content)"
+    if ($raw.status -ge 200 -and $raw.status -lt 300) {
+      Resume-Tree $tree 'c2-refuse-cleanup'
+      Fail 'profile launch was allowed during the quit closure'
+    }
+    if ($raw.content -notmatch 'quitting') { Note 'launch refusal did not carry the quitting reason verbatim (recorded above)' }
+    $runningDuring = Get-RunningProfiles
+    if (@($runningDuring | Where-Object { $_.profile_id -eq $charlieId -or $_.id -eq $charlieId }).Count -gt 0) {
+      Resume-Tree $tree 'c2-refuse-cleanup'; Fail 'Charlie is running although its launch was refused during quit closure'
+    }
+    Label 'C2: profile launch refused during the quit closure, Charlie not running'
+    # Abort toast only after QUIT_WAIT; app + suspended browser alive.
+    $abortToast = $null
+    $deadline = (Get-Date).AddSeconds(300)
+    while ((Get-Date) -lt $deadline) {
+      if (-not (Get-Process 'nexora-browser' -ErrorAction SilentlyContinue)) {
+        Resume-Tree $tree 'c2-refuse-cleanup'; Fail 'app exited although a profile refused to close on quit'
+      }
+      if (-not (Get-Process -Id $alpha.pid -ErrorAction SilentlyContinue)) {
+        Resume-Tree $tree 'c2-refuse-cleanup'; Fail 'suspended profile was force-terminated during quit closure'
+      }
+      $hits = Find-ByNameLike 'did not quit|did not close'
+      if ($hits.Count -gt 0) { $abortToast = ($hits -join ' | '); break }
+      Start-Sleep 2
+    }
+    $elapsed = [math]::Round(((Get-Date) - $tConfirm).TotalSeconds, 1)
+    if (-not $abortToast) {
+      Save-Shot 'fail-c2-refuse-no-abort.png'; Dump-Tree 'uia-c2-refuse-no-abort.txt'
+      Resume-Tree $tree 'c2-refuse-cleanup'
+      Fail "no quit-abort toast within 300s (elapsed ${elapsed}s)"
+    }
+    Note "C2 refuse: abort toast after ${elapsed}s: $abortToast"
+    if ($elapsed -lt 90) { Resume-Tree $tree 'c2-refuse-cleanup'; Fail "quit aborted after only ${elapsed}s - it did not wait QUIT_WAIT for the refusing profile" }
+    Save-Shot 'ui-16c-c2-quit-abort-toast.png'
+    if (-not (Get-Health)) { Resume-Tree $tree 'c2-refuse-cleanup'; Fail 'health dead after quit abort' }
+    Assert-AppStaged 'c2-refuse-after-abort' $true | Out-Null
+    if ((Get-ExeVersion) -ne $R1Version) { Resume-Tree $tree 'c2-refuse-cleanup'; Fail 'exe version changed during refused quit' }
+    Label "C2 refuse: quit aborted after QUIT_WAIT (${elapsed}s), honest toast, app + suspended browser alive, nothing forced, staged intact"
+    # Launch allowed again after the abort.
+    $charlie = Launch-Profile 'S6F Charlie'
+    Note "C2 refuse: launch allowed after abort (Charlie pid $($charlie.pid)); stopping it via API (person stop)"
+    Invoke-Api 'POST' "/profiles/$($charlie.id)/stop" @{} 60 | Out-Null
+    if (-not (Wait-ProfilesGone @($charlie) 60 'c2-charlie-stopped')) { Resume-Tree $tree 'c2-refuse-cleanup'; Fail 'Charlie did not stop after post-abort launch' }
+    Label 'C2: launch refusal released after the quit abort'
+    # Resume: the queued graceful close lands, or quit again succeeds.
+    Resume-Tree $tree 'c2-refuse-unblock'
+    $gone = Wait-ProfilesGone $launched 60 'c2-refuse-after-resume'
+    if (-not $gone) {
+      Note 'profiles still running after resume; quitting again (confirmation names whoever is still open)'
+      $still = @($launched | Where-Object { Get-Process -Id $_.pid -ErrorAction SilentlyContinue } | ForEach-Object { $_.name })
+      Start-Quit 'c2-refuse-retry-quit'
+      Wait-QuitConfirm 'c2-refuse-retry-quit' $still | Out-Null
+      Click-ButtonAfterText 'Quit NEXORA Browser?' 'Close and quit' 60 | Out-Null
+      if (-not (Wait-AppGone 'c2-refuse-retry-quit' 180)) { Fail 'app did not exit on quit retry after resume' }
+      if (-not (Wait-ProfilesGone $launched 30 'c2-refuse-retry-gone')) { Fail 'profile browsers survived quit retry after resume' }
+    } else {
+      Note 'unblocked profiles closed gracefully after resume; quitting the app normally'
+      Quit-App-Normal 'c2-refuse-final-quit' | Out-Null
+    }
+    if ((Get-ExeVersion) -ne $R1Version) { Fail 'exe version changed across refused-quit retry' }
+    Assert-AppStaged 'c2-refuse-final' $true | Out-Null
+    Relaunch-App 'c2-refuse-relaunch' $R1Version 120
+    if (Dismiss-UpdatePromptLater 'c2-refuse-relaunch') { Fail 'update prompt re-asked after refused-quit relaunch' }
+    if ((Get-RunningProfiles).Count -ne 0) { Fail 'Running not 0 after refused-quit relaunch' }
+    Open-UpdatesCard 'c2-refuse-final'
+    Save-Shot 'ui-16d-c2-refuse-recovered.png'
+    Label 'C2 refuse recovery: resume -> quit succeeds, relaunch Running 0, staged/deferred intact'
   }
 
   Run-Scenario '6f6-profile-refusing-to-close' 'suspend whole process tree of one running profile (NtSuspendProcess, OS-level hang); Restart now must abort honestly with no installer and no forced termination; resume unblocks' {
@@ -1208,7 +1339,7 @@ try {
     Click-ButtonAfterText $title 'Restart now' 60 | Out-Null
     Note "refuse: confirmation accepted at $($tConfirm.ToString('HH:mm:ss.fff')); polling for honest abort (toast) vs installer"
     $abortToast = $null; $installerSeen = $false; $alphaKilled = $false
-    $deadline = (Get-Date).AddSeconds(90)
+    $deadline = (Get-Date).AddSeconds(300)
     $lastToastPoll = Get-Date
     while ((Get-Date) -lt $deadline) {
       $sample = Timeline-Sample $tl $launched ''
@@ -1217,7 +1348,7 @@ try {
       if ($sample.exeFile -eq $R2Version) { break }
       if (((Get-Date) - $lastToastPoll).TotalMilliseconds -gt 700) {
         $lastToastPoll = Get-Date
-        $hits = Find-ByNameLike "Couldn.t update the launcher|Some profiles didn.t stop|still running|still open|has not finished closing"
+        $hits = Find-ByNameLike "Couldn.t update the launcher|Some profiles didn.t stop|still running|still open|has not finished closing|did not close"
         if ($hits.Count -gt 0) { $abortToast = ($hits -join ' | '); break }
       }
       Start-Sleep -Milliseconds 250
@@ -1236,13 +1367,31 @@ try {
     if (-not $abortToast) {
       Save-Shot 'fail-refuse-no-abort.png'; Dump-Tree 'uia-refuse-no-abort.txt'; Save-StateCopy 'state-refuse-no-abort.json'
       Resume-Tree $tree 'refuse-cleanup'
-      Fail "no honest abort toast within 90s of Restart now with a refusing profile (elapsed ${elapsed}s)"
+      Fail "no honest abort toast within 300s of Restart now with a refusing profile (elapsed ${elapsed}s)"
     }
     Note "refuse: honest abort after ${elapsed}s: $abortToast"
+    if ($elapsed -lt 90) {
+      Resume-Tree $tree 'refuse-cleanup'
+      Fail "install aborted after only ${elapsed}s - it did not wait QUIT_WAIT for the refusing profile"
+    }
     Save-Shot 'ui-19-refuse-abort-toast.png'
-    # Unblock immediately: the quit machinery escalates a hung
-    # browser after its grace window, so resume now and let the
-    # queued graceful close land. This is the retry precondition.
+    # Card must be back to ready/Restart now on its own (no refresh,
+    # no stuck Installing) while the refusing browser is still up.
+    $cardReady = Wait-TextLike "Update $R2Version is ready" 60
+    $restartBtn = Get-ButtonElement 'Restart now'
+    if (-not $cardReady -or -not $restartBtn) {
+      Save-Shot 'fail-refuse-card-not-ready.png'; Dump-Tree 'uia-refuse-card-fail.txt'
+      Resume-Tree $tree 'refuse-cleanup'
+      Fail "card did not return to ready/Restart now after the abort (ready='$cardReady' restartButton=$($null -ne $restartBtn))"
+    }
+    if (Test-TextPresent "Installing update $R2Version") {
+      Resume-Tree $tree 'refuse-cleanup'; Fail 'card stuck on Installing after the abort'
+    }
+    Note "refuse: card back to '$cardReady' with Restart now offered, no refresh needed"
+    Save-Shot 'ui-19b-refuse-card-ready.png'
+    # Unblock: resume and let the queued graceful close land. This
+    # is the retry precondition; the retry install itself is the
+    # next scenario (3 profiles, double Restart now).
     Resume-Tree $tree 'refuse-unblock'
     $s = Read-State
     if ($s -and $s.install_attempt) { Fail 'install_attempt recorded although installation aborted on profile closure' }
@@ -1250,16 +1399,9 @@ try {
     if ((Get-ExeVersion) -ne $R1Version) { Fail 'exe version changed after aborted install' }
     $cat = Get-CatalogSnapshot 'refuse-after-abort'
     if ($cat.pointer.activeReleaseId -ne $CAT_SEQ5 -or -not $cat.staged) { Fail 'catalog state changed during aborted install' }
-    Label 'installation aborted safely: honest toast, no installer process, no install_attempt, staged+deferred preserved, catalog untouched, suspended profile not force-terminated by the app before the abort'
-    $gone = Wait-ProfilesGone $launched 45 'refuse-after-resume'
-    if (-not $gone) {
-      Note 'profiles still running after resume; stopping via app API (app stop route, labelled unblock cleanup)'
-      foreach ($l in $launched) {
-        try { Invoke-Api 'POST' "/profiles/$($l.id)/stop" @{} 60 | Out-Null } catch { Note "API stop $($l.name): $($_.Exception.Message)" }
-      }
-      $gone = Wait-ProfilesGone $launched 45 'refuse-after-api-stop'
-    }
-    if (-not $gone) { Fail 'profile browsers did not close after unblock (retry precondition unmet)' }
+    Label "C1 refuse: aborted at QUIT_WAIT (${elapsed}s), honest toast, no installer, no install_attempt, staged+deferred preserved, catalog untouched, suspended browser NOT force-killed, card back to ready/Restart now; resume -> retry installs in the next scenario"
+    $gone = Wait-ProfilesGone $launched 60 'refuse-after-resume'
+    if (-not $gone) { Fail 'profile browsers did not close gracefully after unblock (retry precondition unmet; no API stop used)' }
     Note 'refuse: unblocked profiles closed; retry precondition met'
     Refresh-UpdatesCard
     $t = Wait-TextLike "Update $R2Version is ready" 180
@@ -1337,8 +1479,8 @@ try {
         try { $runCount = (Get-RunningProfiles).Count } catch {}
         $pidInfo = @($launched | ForEach-Object { $pp = Get-Process -Id $_.pid -ErrorAction SilentlyContinue; "$($_.name)/pid$($_.pid)=$(if ($pp) { $pp.ProcessName } else { 'gone' })" })
         Note "closure diag: toasts=[$($toasts -join ' | ')] apiRunning=$runCount pids=[$($pidInfo -join ', ')]"
-        if (($toasts -join ' ') -match 'still running' -and $sample.alive.Count -eq 0) {
-          Note 'closure: apply aborted still-running although profile processes are gone - ending wait early for recovery'
+        if (($toasts -join ' ') -match 'still running|did not close') {
+          Note 'closure: apply aborted on profile closure - ending wait early to fail with the timeline'
           break
         }
       }
@@ -1346,65 +1488,7 @@ try {
     }
     if (-not $healthR2) {
       Save-Shot 'fail-closure-timeout.png'; Save-StateCopy 'state-closure-timeout.json'; Dump-Tree 'uia-closure-timeout.txt'
-      $defect = "DEFECT closure-install-hang: health did not report $R2Version within 300s of double Restart now (profilesGoneMs=$profilesGoneMs installerFirstMs=$installerFirstMs); card stuck Installing, staged preserved, no install_attempt observed"
-      Note $defect
-      $script:summary.defects += $defect
-      # Recovery retry, single activation, profiles relaunched so
-      # closure ordering is still exercised on the retry.
-      Note 'recovery: refreshing card and retrying Restart now once (single activation)'
-      Refresh-UpdatesCard
-      $launched2 = @()
-      foreach ($name in $script:profileNames) {
-        try { $launched2 += Launch-Profile $name } catch { Note "recovery relaunch $name failed: $($_.Exception.Message)" }
-      }
-      if ($launched2.Count -gt 0) { $launched = $launched2 }
-      $tl2 = New-Timeline 'timeline-closure-retry.txt'
-      Timeline-Sample $tl2 $launched 'retry-pre-click' | Out-Null
-      if (-not (Activate-App)) { Fail 'could not activate launcher for recovery retry' }
-      Click-Button 'Restart now' 60 | Out-Null
-      if (-not (Wait-Element $title 60)) { Save-Shot 'fail-closure-retry-no-modal.png'; Dump-Tree 'uia-closure-retry-no-modal.txt'; Fail 'recovery retry: confirmation modal did not appear' }
-      Save-Shot 'ui-22b-closure-retry-confirm.png'
-      Click-ButtonAfterText $title 'Restart now' 60 | Out-Null
-      $deadline2 = (Get-Date).AddSeconds(300)
-      $profilesGoneMs = $null; $installerFirstMs = $null; $installerPids = @{}; $exeNewMs = $null
-      while ((Get-Date) -lt $deadline2) {
-        $sample = Timeline-Sample $tl2 $launched 'retry'
-        if ($null -eq $profilesGoneMs -and $sample.alive.Count -eq 0) { $profilesGoneMs = $sample.ms }
-        foreach ($inst in $sample.installers) { if (-not $installerPids.ContainsKey($inst.pid)) { $installerPids[$inst.pid] = $sample.ms } }
-        if ($null -eq $installerFirstMs -and $sample.installers.Count -gt 0) { $installerFirstMs = $sample.ms }
-        if ($null -eq $exeNewMs -and $sample.exeFile -eq $R2Version) { $exeNewMs = $sample.ms }
-        $h = Get-Health
-        if ($h -and $h.version -eq $R2Version) { $healthR2 = $h; break }
-        Start-Sleep -Milliseconds 250
-      }
-      if (-not $healthR2) {
-        Save-Shot 'fail-closure-retry-timeout.png'; Save-StateCopy 'state-closure-retry-timeout.json'; Dump-Tree 'uia-closure-retry-timeout.txt'
-        Note 'recovery2: profiles are already closed by the aborted attempts; Restart now with zero running profiles (staged preserved check)'
-        Assert-AppStaged 'closure-recovery2-pre' $true | Out-Null
-        Refresh-UpdatesCard
-        $tl3 = New-Timeline 'timeline-closure-recovery2.txt'
-        Timeline-Sample $tl3 @() 'recovery2-pre-click' | Out-Null
-        if (-not (Activate-App)) { Fail 'could not activate launcher for recovery2' }
-        Click-Button 'Restart now' 60 | Out-Null
-        if (-not (Wait-Element $title 60)) { Save-Shot 'fail-closure-recovery2-no-modal.png'; Fail 'recovery2: confirmation modal did not appear' }
-        Save-Shot 'ui-22c-closure-recovery2-confirm.png'
-        Click-ButtonAfterText $title 'Restart now' 60 | Out-Null
-        $deadline3 = (Get-Date).AddSeconds(300)
-        $installerFirstMs = $null; $installerPids = @{}; $exeNewMs = $null
-        while ((Get-Date) -lt $deadline3) {
-          $sample = Timeline-Sample $tl3 @() 'recovery2'
-          foreach ($inst in $sample.installers) { if (-not $installerPids.ContainsKey($inst.pid)) { $installerPids[$inst.pid] = $sample.ms } }
-          if ($null -eq $installerFirstMs -and $sample.installers.Count -gt 0) { $installerFirstMs = $sample.ms }
-          if ($null -eq $exeNewMs -and $sample.exeFile -eq $R2Version) { $exeNewMs = $sample.ms }
-          $h = Get-Health
-          if ($h -and $h.version -eq $R2Version) { $healthR2 = $h; break }
-          Start-Sleep -Milliseconds 250
-        }
-        if (-not $healthR2) { Fail "health did not report $R2Version after closure abort, retry, and zero-profile recovery (installerFirstMs=$installerFirstMs)" }
-        Note "recovery2 installed R2 with zero running profiles (installerFirstMs=$installerFirstMs exeNewMs=$exeNewMs); profile processes were already gone before this installer (see closure timelines)"
-        $profilesGoneMs = 0
-      }
-      Note "recovery retry installed R2 (profilesGoneMs=$profilesGoneMs installerFirstMs=$installerFirstMs exeNewMs=$exeNewMs)"
+      Fail "DEFECT closure-install: health did not report $R2Version within 300s of double Restart now with 3 profiles running (profilesGoneMs=$profilesGoneMs installerFirstMs=$installerFirstMs exeNewMs=$exeNewMs)"
     }
     Note "closure: health $R2Version; profilesGoneMs=$profilesGoneMs installerFirstMs=$installerFirstMs exeNewMs=$exeNewMs installerPids=[$($installerPids.Keys -join ',')] duplicateModal=$duplicateModalHandled"
     $script:summary.hashes['closure_timeline'] = [ordered]@{

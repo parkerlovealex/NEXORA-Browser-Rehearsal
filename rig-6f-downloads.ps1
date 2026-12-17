@@ -11,8 +11,15 @@
 # genuine socket/HTTP failures in the installed app, but they are NOT
 # a real internet outage; planted .part files are simulated crash
 # residue; post-download tampering proves revalidation, not the
-# download path. Nothing here installs R2 (no Restart now is ever
-# clicked); the running version must stay 2.3.0 throughout.
+# download path. Nothing here installs (the one Restart now click, in s15, is the
+# C3 apply-of-old refusal: the fresh offer has moved to 2.3.2, so
+# the apply must refuse and install nothing); the running version
+# must stay 2.3.0 throughout. s15 is the C3 supersede acceptance:
+# staged+deferred 2.3.1 preserved byte-identical under a 2.3.2
+# offer (superseded_by marker, card available not ready), intact
+# after the oversized replacement fails (status failed), apply of
+# the old version refused under the differing fresh offer, then a
+# valid retry stages genuine signed 2.3.2 atomically.
 #
 # Scenarios collect pass/fail and continue where safe; a setup
 # failure is fatal. Exit 0 only if every scenario passed.
@@ -21,6 +28,8 @@ param(
   [Parameter(Mandatory = $true)][string]$SetupExe,
   [Parameter(Mandatory = $true)][string]$R2Package,
   [Parameter(Mandatory = $true)][string]$R2LatestJson,
+  [Parameter(Mandatory = $true)][string]$R3Package,
+  [Parameter(Mandatory = $true)][string]$R3Sig,
   [Parameter(Mandatory = $true)][string]$ServerScript,
   [string]$EvidenceDir = (Join-Path $env:RUNNER_TEMP '6f-downloads-evidence')
 )
@@ -75,6 +84,7 @@ $serverLog = Join-Path $ev 'server-log.jsonl'
 $script:serverProc = $null
 $script:profileHash = $null
 $script:r2Sha = $null
+$script:r3Sha = $null
 
 # ---------- process / window helpers (6E rig pattern) ----------
 Add-Type -AssemblyName System.Windows.Forms
@@ -196,6 +206,15 @@ function Find-ByName($root, $name) {
     try { if ($el.Current.Name -eq $name) { $hits += $el } } catch {}
   }
   return $hits
+}
+function Find-ByNameLike($pattern) {
+  $root = Get-Root
+  $hits = @()
+  if (-not $root) { return $hits }
+  foreach ($el in (All-Elements $root)) {
+    try { if ($el.Current.Name -and $el.Current.Name -match $pattern) { $hits += $el.Current.Name } } catch {}
+  }
+  return ,$hits
 }
 function Dump-Tree($file) {
   $root = Get-Root
@@ -428,7 +447,7 @@ function Start-Server {
   if ($script:serverProc -and -not $script:serverProc.HasExited) { Note 'server already running'; return }
   $python = (Get-Command python -ErrorAction SilentlyContinue).Source
   if (-not $python) { $python = (Get-Command python3).Source }
-  $args = @($ServerScript, '--port', '8799', '--package', $R2Package, '--latest-json', $R2LatestJson, '--control', $controlFile, '--log', $serverLog)
+  $args = @($ServerScript, '--port', '8799', '--package', $R2Package, '--latest-json', $R2LatestJson, '--package232', $R3Package, '--sig232', $R3Sig, '--control', $controlFile, '--log', $serverLog)
   $script:serverProc = Start-Process $python -ArgumentList $args -PassThru -WindowStyle Hidden `
     -RedirectStandardOutput (Join-Path $ev 'server-stdout.txt') -RedirectStandardError (Join-Path $ev 'server-stderr.txt')
   $ok = Wait-Until 'server-start' 30 { $null -ne (Get-ServerHealth) }
@@ -566,7 +585,7 @@ function Find-ProfileFile($name) {
 
 try {
   Note "evidence dir: $ev"
-  foreach ($f in @($SetupExe, $R2Package, $R2LatestJson, $ServerScript)) {
+  foreach ($f in @($SetupExe, $R2Package, $R2LatestJson, $R3Package, $R3Sig, $ServerScript)) {
     Assert (Test-Path $f) "input not found: $f"
   }
   $script:summary.hashes['r1_local_setup_sha256'] = (Get-FileHash $SetupExe -Algorithm SHA256).Hash.ToLower()
@@ -574,6 +593,9 @@ try {
   $script:summary.hashes['r2_package_sha256'] = $script:r2Sha
   Note "R1 (local-endpoint rehearsal build) sha256 $($script:summary.hashes['r1_local_setup_sha256'])"
   Note "R2 package sha256 $script:r2Sha ($((Get-Item $R2Package).Length) bytes)"
+  $script:r3Sha = (Get-FileHash $R3Package -Algorithm SHA256).Hash.ToLower()
+  $script:summary.hashes['r3_package_sha256'] = $script:r3Sha
+  Note "R3 (2.3.2) package sha256 $script:r3Sha ($((Get-Item $R3Package).Length) bytes)"
 
   # ================= Setup (fatal on failure) =================
   Set-Mode 'none'
@@ -921,60 +943,129 @@ try {
     Assert-ProfileIntact 's14'
   }
 
-  # ================= S15 oversized replacement vs valid staged =================
-  Scenario 's15-oversized-vs-valid-staged' 'installed app: valid 2.3.1 staged, server then offers 2.3.2 with Content-Length 600 MiB (over the 512 MiB bound, dripped); bound must trip during transfer and the valid staged package must be preserved byte-identical' {
+  # ================= S15 C3 supersede preservation =================
+  Scenario 's15-supersede-preserve-oversized-apply-refused-valid-retry' 'C3: valid 2.3.1 staged+deferred; offer 2.3.2 -> check preserves staged byte-identical with superseded_by marker, card shows 2.3.2 available not ready; oversized download fails -> staged intact, status failed; apply of old 2.3.1 refused under differing fresh 2.3.2 offer; valid retry stages genuine signed 2.3.2 atomically' {
     $before = Assert-StagedValid 's15-before' '2.3.1'
     $beforeSha = $before.staged.sha256
+    Assert ($beforeSha -eq $script:r2Sha) 's15: staged 2.3.1 is not the genuine R2 package'
     if (Test-TextPresent 'Update 2.3.1 is ready to install') {
       Click-Button 'Later' 60 | Out-Null
       Wait-Until 's15-deferred' 60 { (Read-State).deferred_version -eq '2.3.1' } | Out-Null
       Refresh-UpdatesCard
     }
+    $s = Read-State
+    Assert ($s.deferred_version -eq '2.3.1') "s15: 2.3.1 not deferred before the 2.3.2 offer (deferred=$($s.deferred_version))"
+    Note 's15: 2.3.1 staged + deferred; offering 2.3.2 (oversized)'
     Set-Mode 'oversized'
     $seen = Check-And-WaitAvailable 's15' '2.3.2'
     Note "s15: check for 2.3.2 returned '$seen'"
+    Assert ($seen -eq 'Version 2.3.2 is available') "s15: card does not show 2.3.2 available after the superseding check (shows '$seen')"
+    Assert (-not (Test-TextPresent 'Update 2.3.1 is ready to install')) 's15: superseded 2.3.1 still presented as ready'
+    Assert (-not (Test-TextPresent 'Update 2.3.1 is ready. You chose to install it later.')) 's15: superseded 2.3.1 still presented as deferred-ready'
+    Assert (-not (Test-TextPresent 'Restart now')) 's15: Restart now offered for the superseded package'
     $mid = Read-State
-    if ($mid -and $mid.staged) {
-      Note "s15: after the 2.3.2 check, staged is still $($mid.staged.version) sha256 $($mid.staged.sha256)"
-    } else {
-      Observe 's15: the valid staged 2.3.1 package was already discarded by the offer check for the newer 2.3.2, before any download was attempted (supersede discard in launcher_update_offer)'
-    }
     Save-StateCopy 'state-s15-after-check.json'
-    if (Test-TextPresent 'Download update') {
-      $bytesBefore = (Get-ServerHealth).package_bytes_sent
-      Click-Button 'Download update' 60 | Out-Null
-      $ok = Wait-Until 's15' 180 {
-        $s = Read-State
-        return ($s -and $s.last_failure -and $s.last_failure.kind -eq 'too-large')
-      }
-      $sent = (Get-ServerHealth).package_bytes_sent - $bytesBefore
-      Note "s15: oversized transfer aborted; server had sent $sent bytes of the announced 600 MiB when the client went away"
-      $script:summary['s15_oversized_bytes_sent'] = $sent
-      Assert $ok 's15: oversized download was not recorded as too-large'
-      Assert ($sent -lt 64MB) "s15: bound did not trip early in the transfer (server sent $sent bytes)"
-    } else {
-      throw 's15: no Download update button for the oversized offer'
+    Save-Shot 'ui-s15-after-check.png'
+    Assert ($mid -and $mid.staged -and $mid.staged.version -eq '2.3.1' -and $mid.staged.sha256 -eq $beforeSha) `
+      's15: staged 2.3.1 was NOT preserved byte-identical across the 2.3.2 check'
+    Assert ($mid.superseded_by -eq '2.3.2') "s15: superseded_by marker is '$($mid.superseded_by)', expected '2.3.2'"
+    Assert-StagedValid 's15-after-check' '2.3.1' | Out-Null
+    Note "s15: after 2.3.2 check staged 2.3.1 preserved byte-identical, superseded_by=$($mid.superseded_by), card shows 2.3.2 available not ready"
+    # Oversized replacement download fails; staged intact, status failed.
+    Assert (Test-TextPresent 'Download update') 's15: no Download update button for the 2.3.2 offer'
+    $bytesBefore = (Get-ServerHealth).package_bytes_sent
+    Click-Button 'Download update' 60 | Out-Null
+    $ok = Wait-Until 's15' 180 {
+      $st = Read-State
+      return ($st -and $st.last_failure -and $st.last_failure.kind -eq 'too-large' -and $st.last_failure.version -eq '2.3.2')
     }
+    $sent = (Get-ServerHealth).package_bytes_sent - $bytesBefore
+    Note "s15: oversized transfer aborted; server had sent $sent bytes of the announced 600 MiB when the client went away"
+    $script:summary['s15_oversized_bytes_sent'] = $sent
+    Assert $ok 's15: oversized download was not recorded as too-large for 2.3.2'
+    Assert ($sent -lt 64MB) "s15: bound did not trip early in the transfer (server sent $sent bytes)"
+    $ui = Wait-UiAnyText @('Could not check for updates') 60 's15'
+    Assert $ui 's15: card did not show the failed status after the oversized replacement'
     $s = Read-State
-    Save-StateCopy 'state-s15.json'
-    Save-Shot 'ui-s15.png'
-    Assert (-not ($s -and $s.staged -and $s.staged.version -eq '2.3.2')) 's15: the oversized package became staged/ready'
+    Save-StateCopy 'state-s15-after-oversized.json'
+    Save-Shot 'ui-s15-after-oversized.png'
+    Assert ($s.staged -and $s.staged.version -eq '2.3.1' -and $s.staged.sha256 -eq $beforeSha) `
+      's15: valid staged 2.3.1 was NOT preserved byte-identical across the oversized replacement attempt'
+    Assert ($s.superseded_by -eq '2.3.2') "s15: superseded_by marker lost after oversized failure ('$($s.superseded_by)')"
+    Assert (-not $s.install_attempt) 's15: install_attempt recorded during oversized failure'
+    Assert-StagedValid 's15-after-oversized' '2.3.1' | Out-Null
     Assert-StillR1 's15'
     Assert-ProfileIntact 's15'
-    # The task assertion, checked last so the evidence above is complete:
-    Assert ($s -and $s.staged -and $s.staged.version -eq '2.3.1' -and $s.staged.sha256 -eq $beforeSha) `
-      's15: valid staged 2.3.1 was NOT preserved byte-identical across the oversized replacement attempt'
-    Assert-StagedValid 's15-after' '2.3.1' | Out-Null
+    Note 's15: oversized replacement failed (too-large), status failed on card, staged 2.3.1 intact byte-identical'
+    # Apply of the old version refused under the differing fresh
+    # offer: offer returns to 2.3.1 so the card is ready again,
+    # then the endpoint moves to 2.3.2 before Restart now is
+    # confirmed; the native apply fresh-check must refuse.
+    Set-Mode 'good'
+    $seen = Check-And-WaitAvailable 's15-apply-pre' '2.3.1'
+    Assert ($seen -in @('Update 2.3.1 is ready to install', 'Update 2.3.1 is ready. You chose to install it later.')) `
+      "s15: card not ready/deferred again when the offer returned to 2.3.1 (shows '$seen')"
+    $s = Read-State
+    Assert (-not $s.superseded_by) "s15: superseded_by marker not cleared when the offer returned to 2.3.1 ('$($s.superseded_by)')"
+    Note 's15: offer back to 2.3.1, marker cleared, card ready; now moving the endpoint to 2.3.2 and clicking Restart now'
+    Set-Mode 'good232'
+    Click-Button 'Restart now' 60 | Out-Null
+    $title = 'NEXORA Browser 2.3.1 is available'
+    $modal = Wait-UiAnyText @($title) 60 's15-apply'
+    Assert $modal 's15: Restart now confirmation modal did not appear'
+    Save-Shot 'ui-s15-apply-confirm.png'
+    Click-ButtonAfterText $title 'Restart now' 60 | Out-Null
+    $toast = $null
+    $deadline = (Get-Date).AddSeconds(120)
+    while ((Get-Date) -lt $deadline) {
+      $hits = Find-ByNameLike "Couldn.t update the launcher|update changed|no longer available"
+      if ($hits.Count -gt 0) { $toast = ($hits -join ' | '); break }
+      if ((Get-ExeVersion) -ne '2.3.0') { break }
+      Start-Sleep 2
+    }
+    Save-Shot 'ui-s15-apply-refused.png'
+    Save-StateCopy 'state-s15-after-apply-refused.json'
+    Assert $toast 's15: apply of old 2.3.1 under fresh 2.3.2 offer produced no refusal toast'
+    Note "s15: apply of old refused: $toast"
+    Assert-StillR1 's15-apply'
+    $s = Read-State
+    Assert ($s.staged -and $s.staged.version -eq '2.3.1' -and $s.staged.sha256 -eq $beforeSha) `
+      's15: staged 2.3.1 not preserved byte-identical after the refused apply'
+    Assert ($s.superseded_by -eq '2.3.2') "s15: superseded_by marker after refused apply is '$($s.superseded_by)', expected '2.3.2'"
+    Assert (-not $s.install_attempt) 's15: install_attempt recorded although the apply was refused'
+    Assert-ProfileIntact 's15-apply'
+    Note 's15: apply of old refused under differing fresh offer; nothing installed, staged preserved, marker set, no install_attempt'
+    # Valid retry: genuine signed 2.3.2 stages atomically.
+    Refresh-UpdatesCard
+    $seen = Check-And-WaitAvailable 's15-retry' '2.3.2'
+    Assert ($seen -eq 'Version 2.3.2 is available') "s15: retry check does not show 2.3.2 available (shows '$seen')"
+    Download-And-WaitStaged 's15-retry' '2.3.2'
+    $s = Read-State
+    Save-StateCopy 'state-s15-final.json'
+    Save-Shot 'ui-s15-final.png'
+    Assert ($s.staged.sha256 -eq $script:r3Sha) 's15: staged 2.3.2 is not byte-identical to the genuine signed R3 package'
+    Assert (-not $s.superseded_by) "s15: superseded_by marker remains after 2.3.2 staged ('$($s.superseded_by)')"
+    Assert (-not $s.install_attempt) 's15: install_attempt recorded although nothing was installed'
+    $pkgs = @(Get-ChildItem $stagingDir -Filter 'package*.bin')
+    Assert ($pkgs.Count -eq 1) "s15: expected exactly one staged package file after atomic replacement, found $($pkgs.Count)"
+    Assert-StillR1 's15-final'
+    Assert-ProfileIntact 's15-final'
+    Note 's15: valid retry staged genuine 2.3.2 atomically (single package file, marker cleared); still on 2.3.0, nothing installed'
   }
 
   # ================= S16 recovery =================
-  Scenario 's16-recovery-good-download' 'installed app: genuine 2.3.1 download after the oversized scenario, no profile deletion' {
+  Scenario 's16-recovery-good-download' 'installed app: rig-labelled staging reset while closed, then genuine 2.3.1 download after the supersede scenario, no profile deletion' {
+    Quit-App-Normal 's16-quit'
+    if (Test-Path $stagingDir) { Remove-Item $stagingDir -Recurse -Force }
+    Note 's16: staging area reset by the rig while app closed (isolation, not app behaviour)'
     Set-Mode 'good'
+    Relaunch-App 's16'
+    Open-UpdatesCard 's16'
     $seen = Check-And-WaitAvailable 's16' '2.3.1'
-    Assert ($seen -in @('Version 2.3.1 is available', 'Update 2.3.1 is ready to install', 'Update 2.3.1 is ready. You chose to install it later.')) "s16: unexpected card state '$seen'"
     if ($seen -eq 'Version 2.3.1 is available') {
       Download-And-WaitStaged 's16' '2.3.1'
     } else {
+      Assert ($seen -in @('Update 2.3.1 is ready to install', 'Update 2.3.1 is ready. You chose to install it later.')) "s16: unexpected card state '$seen'"
       Assert-StagedValid 's16' '2.3.1' | Out-Null
       Save-Shot 'ui-s16.png'
     }
@@ -983,7 +1074,7 @@ try {
     Assert-StillR1 's16'
     Assert-ProfileIntact 's16'
     Quit-App-Normal 's16-final-quit'
-    Note 's16: recovery complete, ordinary quit clean, still on 2.3.0 (nothing installed in 6F.2)'
+    Note 's16: recovery complete, ordinary quit clean, still on 2.3.0 (nothing installed in 6F.2/C3)'
   }
 
   $failed = @($script:scenarios | Where-Object { $_.status -eq 'fail' })
