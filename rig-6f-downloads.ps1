@@ -988,7 +988,7 @@ try {
 
   $failed = @($script:scenarios | Where-Object { $_.status -eq 'fail' })
   if ($failed.Count -eq 0) { $script:summary.result = 'pass' }
-  else { $script:summary.result = 'fail'; $script:summary.error = "$($failed.Count) scenario(s) failed: $(($failed | Select-Object -ExpandProperty name) -join ', ')" }
+  else { $script:summary.result = 'fail'; $script:summary.error = "$($failed.Count) scenario(s) failed: $(($failed | ForEach-Object { $_.name }) -join ', ')" }
   Note "6F.2 DOWNLOADS: $($script:scenarios.Count - $failed.Count)/$($script:scenarios.Count) scenarios passed"
 } catch {
   $script:summary.result = 'fail'

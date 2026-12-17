@@ -30,9 +30,15 @@ on:
         required: true
         default: '2d486bfd5a5c627fe4f9e54c0e52173b70c421c8'
         type: string
+      build_run_id:
+        description: 'Optional: reuse the 6f-r1-local artifact from this earlier run instead of rebuilding'
+        required: false
+        default: ''
+        type: string
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: stage6f-downloads
@@ -48,6 +54,7 @@ env:
 jobs:
   build-r1-local:
     name: build R1 2.3.0 (loopback endpoint, rehearsal key)
+    if: inputs.build_run_id == ''
     runs-on: windows-latest
     timeout-minutes: 180
     steps:
@@ -294,6 +301,7 @@ jobs:
   rig:
     name: 6F.2 downloads rig (installed R1, local server)
     needs: build-r1-local
+    if: always() && (needs.build-r1-local.result == 'success' || needs.build-r1-local.result == 'skipped')
     runs-on: windows-latest
     timeout-minutes: 120
     steps:
@@ -302,11 +310,21 @@ jobs:
         with:
           path: rehearsal
 
-      - name: Download R1 local-endpoint artifact
+      - name: Download R1 local-endpoint artifact (this run)
+        if: inputs.build_run_id == ''
         uses: actions/download-artifact@v4
         with:
           name: 6f-r1-local
           path: r1
+
+      - name: Download R1 local-endpoint artifact (reused build run)
+        if: inputs.build_run_id != ''
+        uses: actions/download-artifact@v4
+        with:
+          name: 6f-r1-local
+          path: r1
+          run-id: ${{ inputs.build_run_id }}
+          github-token: ${{ github.token }}
 
       - name: Fetch genuine R2 package + latest.json from the rehearsal release (read-only)
         shell: bash
