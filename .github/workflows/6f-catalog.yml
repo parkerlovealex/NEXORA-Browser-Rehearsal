@@ -1,0 +1,128 @@
+name: NEXORA - Stage 6F catalog (6F.3 offline restart + 6F.8 across app update)
+
+# Disposable Windows runners only. Reuses the rehearsal R1 artifact
+# (catalog pipeline identical to production; only the app-update
+# endpoint/pubkey were overlaid at build time). The catalog card
+# fetches the live production pointer read-only; nothing here
+# publishes, moves the pointer, or activates anything outside the
+# runner's own app data. 6F.3 cuts the app's network with
+# program-scoped firewall blocks; 6F.8 installs the rehearsal R2
+# with a verified catalog staged unactivated.
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_run_id:
+        description: 'Run ID holding rehearsal-r1 artifact (R2 release already published)'
+        required: true
+        default: '50141044721'
+      only:
+        description: 'Which block to run'
+        required: true
+        type: choice
+        options: ['all', '6f3', '6f8']
+        default: 'all'
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  block-6f3:
+    name: 6F.3 offline restart with pending catalog
+    if: inputs.only == 'all' || inputs.only == '6f3'
+    runs-on: windows-latest
+    timeout-minutes: 180
+    steps:
+      - name: Checkout rehearsal repo (rig)
+        uses: actions/checkout@v4
+        with:
+          path: rehearsal
+
+      - name: Download R1 artifact from build run
+        uses: actions/download-artifact@v4
+        with:
+          name: rehearsal-r1
+          path: r1
+          run-id: ${{ inputs.build_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Run 6F.3 rig
+        shell: pwsh
+        run: |
+          $setup = Get-ChildItem 'r1/*-setup.exe' | Select-Object -First 1
+          if (-not $setup) { Write-Host '::error::R1 setup exe not found in artifact'; exit 1 }
+          Write-Host "R1 installer: $($setup.FullName)"
+          & pwsh -NoProfile -File rehearsal/rig-6f-catalog.ps1 -Block 6F3 -SetupExe $setup.FullName -EvidenceDir (Join-Path $env:RUNNER_TEMP '6f3-evidence')
+          exit $LASTEXITCODE
+
+      - name: Upload 6F.3 evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: 6f3-catalog-evidence
+          path: ${{ runner.temp }}/6f3-evidence
+          if-no-files-found: warn
+
+      - name: Uninstall the test install
+        if: always()
+        shell: pwsh
+        run: |
+          Get-Process 'nexora-browser' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+          Start-Sleep 2
+          netsh advfirewall firewall delete rule name="S6F-BLOCK-APP" | Out-Null
+          $uninstaller = Join-Path $env:LOCALAPPDATA 'NEXORA Browser\uninstall.exe'
+          if (Test-Path $uninstaller) {
+            Start-Process $uninstaller -ArgumentList '/S' -Wait | Out-Null
+            Start-Sleep 3
+            Write-Host 'test install removed'
+          }
+
+  block-6f8:
+    name: 6F.8 catalog preservation across app update
+    if: inputs.only == 'all' || inputs.only == '6f8'
+    runs-on: windows-latest
+    timeout-minutes: 180
+    steps:
+      - name: Checkout rehearsal repo (rig)
+        uses: actions/checkout@v4
+        with:
+          path: rehearsal
+
+      - name: Download R1 artifact from build run
+        uses: actions/download-artifact@v4
+        with:
+          name: rehearsal-r1
+          path: r1
+          run-id: ${{ inputs.build_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Run 6F.8 rig
+        shell: pwsh
+        run: |
+          $setup = Get-ChildItem 'r1/*-setup.exe' | Select-Object -First 1
+          if (-not $setup) { Write-Host '::error::R1 setup exe not found in artifact'; exit 1 }
+          Write-Host "R1 installer: $($setup.FullName)"
+          & pwsh -NoProfile -File rehearsal/rig-6f-catalog.ps1 -Block 6F8 -SetupExe $setup.FullName -EvidenceDir (Join-Path $env:RUNNER_TEMP '6f8-evidence')
+          exit $LASTEXITCODE
+
+      - name: Upload 6F.8 evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: 6f8-catalog-evidence
+          path: ${{ runner.temp }}/6f8-evidence
+          if-no-files-found: warn
+
+      - name: Uninstall the test install
+        if: always()
+        shell: pwsh
+        run: |
+          Get-Process 'nexora-browser' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+          Start-Sleep 2
+          $uninstaller = Join-Path $env:LOCALAPPDATA 'NEXORA Browser\uninstall.exe'
+          if (Test-Path $uninstaller) {
+            Start-Process $uninstaller -ArgumentList '/S' -Wait | Out-Null
+            Start-Sleep 3
+            Write-Host 'test install removed'
+          }
