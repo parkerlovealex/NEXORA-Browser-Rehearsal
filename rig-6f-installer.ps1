@@ -686,7 +686,7 @@ function Watch-Install($label, $mode, $timeoutSec, $confirmElement) {
     if ($mode -eq 'failure' -and $installerSeen -and
         ((Get-Date) - $lastDialogCheck).TotalMilliseconds -gt 1000) {
       $lastDialogCheck = Get-Date
-      foreach ($btn in @('Abort', 'Close', 'Finish', 'OK')) {
+      foreach ($btn in $(if ($dialogHandled) { @('Cancel', 'Close', 'Finish') } else { @('Abort') })) {
         $found = [WinEnum]::FindDialogWithButton($btn)
         if (-not $found) { continue }
         $parts = $found -split '\|', 4
@@ -1078,6 +1078,18 @@ function Minimize-HostConsole {
       }
     }
   } catch { Note "host console minimize failed: $($_.Exception.Message)" }
+  # Dismiss the runner's paging-file notice if present; it obscures
+  # installer dialogs in screenshots. Harmless OS notice, recorded.
+  try {
+    $found = [WinEnum]::FindDialogWithButton('OK')
+    if ($found) {
+      $parts = $found -split '\|', 4
+      if ($parts[2] -eq 'System Properties') {
+        [WinEnum]::ClickButton([int64]$parts[3])
+        Note 'dismissed runner System Properties paging-file notice'
+      }
+    }
+  } catch {}
 }
 
 # ================= main =================
