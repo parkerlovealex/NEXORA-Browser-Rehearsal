@@ -1300,8 +1300,9 @@ try {
     Note "closure: confirmation double-clicked at $($tConfirm.ToString('HH:mm:ss.fff')); timeline polling"
     $profilesGoneMs = $null; $installerFirstMs = $null; $installerPids = @{}
     $exeNewMs = $null; $healthR2 = $null; $duplicateModalHandled = $false
-    $deadline = (Get-Date).AddSeconds(600)
+    $deadline = (Get-Date).AddSeconds(300)
     $lastModalPoll = Get-Date
+    $lastDiag = Get-Date
     while ((Get-Date) -lt $deadline) {
       $sample = Timeline-Sample $tl $launched ''
       if ($null -eq $profilesGoneMs -and $sample.alive.Count -eq 0) {
@@ -1329,11 +1330,54 @@ try {
           try { Click-ButtonAfterText $title 'Later' 30 | Out-Null } catch { Note "duplicate modal Later failed: $($_.Exception.Message)" }
         }
       }
+      if (((Get-Date) - $lastDiag).TotalSeconds -gt 15) {
+        $lastDiag = Get-Date
+        $toasts = Find-ByNameLike 'Installing launcher|Couldn.t update|still running|Another update operation'
+        $runCount = -1
+        try { $runCount = (Get-RunningProfiles).Count } catch {}
+        $pidInfo = @($launched | ForEach-Object { $pp = Get-Process -Id $_.pid -ErrorAction SilentlyContinue; "$($_.name)/pid$($_.pid)=$(if ($pp) { $pp.ProcessName } else { 'gone' })" })
+        Note "closure diag: toasts=[$($toasts -join ' | ')] apiRunning=$runCount pids=[$($pidInfo -join ', ')]"
+      }
       Start-Sleep -Milliseconds 250
     }
     if (-not $healthR2) {
-      Save-Shot 'fail-closure-timeout.png'; Save-StateCopy 'state-closure-timeout.json'
-      Fail "health did not report $R2Version within 600s of double Restart now (profilesGoneMs=$profilesGoneMs installerFirstMs=$installerFirstMs)"
+      Save-Shot 'fail-closure-timeout.png'; Save-StateCopy 'state-closure-timeout.json'; Dump-Tree 'uia-closure-timeout.txt'
+      $defect = "DEFECT closure-install-hang: health did not report $R2Version within 300s of double Restart now (profilesGoneMs=$profilesGoneMs installerFirstMs=$installerFirstMs); card stuck Installing, staged preserved, no install_attempt observed"
+      Note $defect
+      $script:summary.defects += $defect
+      # Recovery retry, single activation, profiles relaunched so
+      # closure ordering is still exercised on the retry.
+      Note 'recovery: refreshing card and retrying Restart now once (single activation)'
+      Refresh-UpdatesCard
+      $launched2 = @()
+      foreach ($name in $script:profileNames) {
+        try { $launched2 += Launch-Profile $name } catch { Note "recovery relaunch $name failed: $($_.Exception.Message)" }
+      }
+      if ($launched2.Count -gt 0) { $launched = $launched2 }
+      $tl2 = New-Timeline 'timeline-closure-retry.txt'
+      Timeline-Sample $tl2 $launched 'retry-pre-click' | Out-Null
+      if (-not (Activate-App)) { Fail 'could not activate launcher for recovery retry' }
+      Click-Button 'Restart now' 60 | Out-Null
+      if (-not (Wait-Element $title 60)) { Save-Shot 'fail-closure-retry-no-modal.png'; Dump-Tree 'uia-closure-retry-no-modal.txt'; Fail 'recovery retry: confirmation modal did not appear' }
+      Save-Shot 'ui-22b-closure-retry-confirm.png'
+      Click-ButtonAfterText $title 'Restart now' 60 | Out-Null
+      $deadline2 = (Get-Date).AddSeconds(300)
+      $profilesGoneMs = $null; $installerFirstMs = $null; $installerPids = @{}; $exeNewMs = $null
+      while ((Get-Date) -lt $deadline2) {
+        $sample = Timeline-Sample $tl2 $launched 'retry'
+        if ($null -eq $profilesGoneMs -and $sample.alive.Count -eq 0) { $profilesGoneMs = $sample.ms }
+        foreach ($inst in $sample.installers) { if (-not $installerPids.ContainsKey($inst.pid)) { $installerPids[$inst.pid] = $sample.ms } }
+        if ($null -eq $installerFirstMs -and $sample.installers.Count -gt 0) { $installerFirstMs = $sample.ms }
+        if ($null -eq $exeNewMs -and $sample.exeFile -eq $R2Version) { $exeNewMs = $sample.ms }
+        $h = Get-Health
+        if ($h -and $h.version -eq $R2Version) { $healthR2 = $h; break }
+        Start-Sleep -Milliseconds 250
+      }
+      if (-not $healthR2) {
+        Save-Shot 'fail-closure-retry-timeout.png'; Save-StateCopy 'state-closure-retry-timeout.json'; Dump-Tree 'uia-closure-retry-timeout.txt'
+        Fail "health did not report $R2Version within 300s of double Restart now nor recovery retry (profilesGoneMs=$profilesGoneMs installerFirstMs=$installerFirstMs)"
+      }
+      Note "recovery retry installed R2 (profilesGoneMs=$profilesGoneMs installerFirstMs=$installerFirstMs exeNewMs=$exeNewMs)"
     }
     Note "closure: health $R2Version; profilesGoneMs=$profilesGoneMs installerFirstMs=$installerFirstMs exeNewMs=$exeNewMs installerPids=[$($installerPids.Keys -join ',')] duplicateModal=$duplicateModalHandled"
     $script:summary.hashes['closure_timeline'] = [ordered]@{
