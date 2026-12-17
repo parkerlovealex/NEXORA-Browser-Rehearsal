@@ -1,0 +1,396 @@
+# NEXORA - Stage 6E controlled R1 -> R2 update rehearsal
+#
+# Lives in the rehearsal repo (parkerlovealex/NEXORA-Browser-Rehearsal)
+# as .github/workflows/rehearsal.yml, with rig.ps1 and overlay.py at
+# that repo's root. Manual dispatch only.
+#
+# What it proves: the genuine end-to-end self-update of the installed
+# app - background check, silent download, signature + signed-version
+# verification, durable staging, Later across quit/relaunch, Restart
+# now, passive NSIS install, confirmation by the new version starting,
+# staging cleanup, and profile/settings/catalog preservation - on a
+# rehearsal channel that is cryptographically and structurally
+# isolated from production:
+#   * builds come from the production repo at one pinned commit;
+#   * overlay.py asserts the checkout is production-configured exactly
+#     (endpoint + pubkey SHA-256) BEFORE overlaying version, endpoint
+#     and pubkey to the rehearsal repo/key, and asserts no production
+#     trust string survives the overlay;
+#   * packages are signed with the rehearsal-only key (repo secret
+#     TAURI_SIGNING_PRIVATE_KEY, no password), never the production
+#     key, which this repo does not hold;
+#   * R2 is published only as this repo's own latest release.
+# Production releases, tags and the production workflow are untouched.
+#
+# Jobs: build (R1 2.3.0 + R2 2.3.1, windows) -> publish-r2 (this
+# repo's v2.3.1-rehearsal release, NOT a prerelease, so the updater's
+# releases/latest/download/latest.json resolves to it) -> rehearsal
+# (install R1 on a fresh runner, run rig.ps1 against the live
+# rehearsal endpoint).
+#
+# Re-runs are idempotent: the R2 release is deleted and recreated, and
+# the rig runner is disposable. Concurrency is serialized and never
+# cancelled mid-flight: two runs must not race the release, and a run
+# must not be killed during the install phase.
+name: NEXORA - Stage 6E update rehearsal (R1 to R2)
+
+on:
+  workflow_dispatch:
+    inputs:
+      app_sha:
+        description: 'Exact parkerlovealex/NEXORA-Browser commit to build R1/R2 from'
+        required: true
+        default: '2d486bfd5a5c627fe4f9e54c0e52173b70c421c8'
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: stage6e-rehearsal
+  cancel-in-progress: false
+
+env:
+  APP_REPO: parkerlovealex/NEXORA-Browser
+  REHEARSAL_REPO: parkerlovealex/NEXORA-Browser-Rehearsal
+  R1_VERSION: '2.3.0'
+  R2_VERSION: '2.3.1'
+  R2_TAG: v2.3.1-rehearsal
+
+jobs:
+  build:
+    name: build ${{ matrix.id }} (${{ matrix.version }})
+    runs-on: windows-latest
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - id: r1
+            version: '2.3.0'
+          - id: r2
+            version: '2.3.1'
+    steps:
+      - name: Checkout rehearsal repo (scripts)
+        uses: actions/checkout@v4
+        with:
+          path: rehearsal
+
+      - name: Checkout app repo at the pinned commit
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.APP_REPO }}
+          ref: ${{ inputs.app_sha }}
+          path: app
+
+      - name: Verify checked-out app commit
+        shell: bash
+        working-directory: app
+        env:
+          EXPECTED_SHA: ${{ inputs.app_sha }}
+        run: |
+          if ! [[ "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::app_sha input is not a 40-character lowercase hex SHA"
+            exit 1
+          fi
+          actual=$(git rev-parse HEAD)
+          echo "checked out: $actual"
+          if [ "$actual" != "$EXPECTED_SHA" ]; then
+            echo "::error::checkout is not the pinned commit"
+            exit 1
+          fi
+
+      # Isolation assertions + overlay. Fails the build if the
+      # checkout is not production-configured exactly, or if any
+      # production endpoint/key survives the overlay.
+      - name: Overlay rehearsal version/endpoint/pubkey (isolation asserted)
+        shell: bash
+        run: python rehearsal/overlay.py --app app --version "${{ matrix.version }}"
+
+      - name: Set up Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            app/package-lock.json
+            app/ui-kit/package-lock.json
+
+      - name: Set up Rust (stable, x86_64-pc-windows-msvc)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo registry + build target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            app/src-tauri/target
+          key: rehearsal-win-x64-cargo-${{ matrix.id }}-${{ hashFiles('app/src-tauri/Cargo.lock') }}
+          restore-keys: |
+            rehearsal-win-x64-cargo-${{ matrix.id }}-
+            rehearsal-win-x64-cargo-
+
+      - name: npm ci (locked CLI 2.13.0)
+        working-directory: app
+        run: npm ci
+
+      - name: Verify locked Tauri CLI version
+        shell: bash
+        working-directory: app
+        run: |
+          v=$(node -p "require('./node_modules/@tauri-apps/cli/package.json').version")
+          echo "tauri CLI: $v"
+          if [ "$v" != "2.13.0" ]; then
+            echo "::error::locked CLI is $v, expected 2.13.0 (signed-version recording needs >= 2.11.5)"
+            exit 1
+          fi
+
+      - name: Verify catalog integrity (source)
+        shell: bash
+        working-directory: app
+        run: node scripts/verify-catalog-integrity.mjs public/catalog
+
+      - name: Build frontend (catalog guard)
+        working-directory: app
+        run: npm run build
+
+      - name: Verify catalog integrity (dist)
+        shell: bash
+        working-directory: app
+        run: node scripts/verify-catalog-integrity.mjs dist/catalog
+
+      - name: Clean stale bundles
+        shell: bash
+        working-directory: app
+        run: rm -rf "src-tauri/target/x86_64-pc-windows-msvc/release/bundle"
+
+      - name: Purge stale vault-check helper artifacts
+        shell: bash
+        working-directory: app
+        run: find "src-tauri/target/x86_64-pc-windows-msvc" -name 'nm_vault_check*' -exec rm -rf {} + 2>/dev/null || true
+
+      # createUpdaterArtifacts stays true (production config), so the
+      # build produces the signed updater package; without the
+      # rehearsal signing key it fails rather than shipping unsigned.
+      # The rehearsal key has no password.
+      - name: Build Tauri NSIS bundle (rehearsal-signed)
+        shell: bash
+        working-directory: app
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ''
+        run: |
+          if [ -z "$TAURI_SIGNING_PRIVATE_KEY" ]; then
+            echo "::error::TAURI_SIGNING_PRIVATE_KEY secret is not set in the rehearsal repo"
+            exit 1
+          fi
+          npx tauri build --target x86_64-pc-windows-msvc --bundles nsis
+
+      - name: Collect installer + signature, verify signed version
+        shell: bash
+        run: |
+          set -euo pipefail
+          bundle="app/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis"
+          ls -la "$bundle"
+          mapfile -t setups < <(find "$bundle" -maxdepth 1 -name '*-setup.exe')
+          if [ "${#setups[@]}" -ne 1 ]; then
+            echo "::error::expected exactly one NSIS setup exe, found ${#setups[@]}"
+            exit 1
+          fi
+          setup="${setups[0]}"
+          sig="$setup.sig"
+          if [ ! -f "$sig" ]; then
+            echo "::error::updater signature missing beside the installer: $sig"
+            exit 1
+          fi
+          size=$(stat -c%s "$setup")
+          echo "installer: $setup ($size bytes)"
+          if [ "$size" -lt 5242880 ]; then
+            echo "::error::installer is implausibly small: $size bytes"
+            exit 1
+          fi
+          # The app requires an authenticated signed version; refuse
+          # to publish/ship a package it would itself reject.
+          python rehearsal/overlay.py --check-sig "$sig" --version "${{ matrix.version }}"
+          mkdir -p out
+          cp "$setup" out/
+          cp "$sig" out/
+          (cd out && sha256sum -- * > SHA256SUMS.txt && cat SHA256SUMS.txt)
+          {
+            echo "version=${{ matrix.version }}"
+            echo "app_sha=${{ inputs.app_sha }}"
+            echo "installer=$(basename "$setup")"
+          } > out/BUILD-INFO.txt
+          cat out/BUILD-INFO.txt
+
+      - name: Upload ${{ matrix.id }} artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rehearsal-${{ matrix.id }}
+          path: out
+          if-no-files-found: error
+
+  publish-r2:
+    name: publish R2 as rehearsal latest release
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Download R2 artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: rehearsal-r2
+          path: r2
+
+      # latest.json mirrors the production shape. Both the
+      # bundle-typed key the NSIS install looks up and the bare
+      # platform key name the same package+signature. GitHub turns
+      # spaces in asset names into dots; name the asset so here, so
+      # the URL in latest.json matches the uploaded asset exactly.
+      - name: Write latest.json
+        shell: bash
+        env:
+          TAG: ${{ env.R2_TAG }}
+          REPO: ${{ env.REHEARSAL_REPO }}
+          VERSION: ${{ env.R2_VERSION }}
+        run: |
+          set -euo pipefail
+          cd r2
+          ls -la
+          for f in *' '*; do [ -e "$f" ] && mv -v "$f" "${f// /.}"; done
+          python3 - <<'PY'
+          import datetime, json, os, sys, urllib.parse
+          tag, repo, version = os.environ["TAG"], os.environ["REPO"], os.environ["VERSION"]
+          setups = [f for f in os.listdir(".") if f.endswith("-setup.exe")]
+          if len(setups) != 1:
+              sys.exit(f"::error::expected exactly one setup exe, found {setups}")
+          setup = setups[0]
+          sig_path = setup + ".sig"
+          if not os.path.isfile(sig_path):
+              sys.exit(f"::error::signature file missing: {sig_path}")
+          signature = open(sig_path).read().strip()
+          url = f"https://github.com/{repo}/releases/download/{tag}/{urllib.parse.quote(setup)}"
+          entry = {"signature": signature, "url": url}
+          doc = {
+              "version": version,
+              "notes": f"https://github.com/{repo}/releases/tag/{tag}",
+              "pub_date": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "platforms": {
+                  "windows-x86_64-nsis": entry,
+                  "windows-x86_64": entry,
+              },
+          }
+          with open("latest.json", "w") as out:
+              json.dump(doc, out, indent=2)
+          print(json.dumps({k: (v if k != "platforms" else {pk: pv["url"] for pk, pv in v.items()}) for k, v in doc.items()}, indent=2))
+          PY
+          sha256sum -- *-setup.exe latest.json | tee SHA256SUMS-publish.txt
+
+      # Delete + recreate: idempotent re-runs, and the fresh release
+      # is unambiguously this repo's latest. NOT a prerelease: the
+      # updater endpoint is releases/latest/download/latest.json,
+      # which GitHub resolves only to the latest non-prerelease.
+      - name: Create R2 release (replacing any previous rehearsal release)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ env.R2_TAG }}
+          REPO: ${{ env.REHEARSAL_REPO }}
+          VERSION: ${{ env.R2_VERSION }}
+          APP_SHA: ${{ inputs.app_sha }}
+        run: |
+          set -euo pipefail
+          cd r2
+          setup=$(ls *-setup.exe)
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            echo "deleting previous $TAG release for an idempotent re-run"
+            gh release delete "$TAG" --repo "$REPO" --yes --cleanup-tag
+          fi
+          gh release create "$TAG" "$setup" latest.json \
+            --repo "$REPO" \
+            --target "$GITHUB_SHA" \
+            --title "NEXORA Browser $VERSION (Stage 6E rehearsal)" \
+            --notes "Stage 6E rehearsal R2, built from $APP_REPO@$APP_SHA with the rehearsal signing key and rehearsal endpoint overlaid. Not a production release; production installs cannot see or verify this package."
+          gh release view "$TAG" --repo "$REPO" --json tagName,isPrerelease,isDraft,assets \
+            --jq '{tag: .tagName, prerelease: .isPrerelease, draft: .isDraft, assets: [.assets[].name]}'
+
+      - name: Verify latest resolves to R2 and latest.json is fetchable unauthenticated
+        shell: bash
+        env:
+          TAG: ${{ env.R2_TAG }}
+          REPO: ${{ env.REHEARSAL_REPO }}
+          VERSION: ${{ env.R2_VERSION }}
+        run: |
+          set -euo pipefail
+          for i in $(seq 1 30); do
+            latest=$(curl -fsSL "https://api.github.com/repos/$REPO/releases/latest" | python3 -c 'import json,sys; print(json.load(sys.stdin)["tag_name"])' || true)
+            echo "attempt $i: latest release tag = ${latest:-<none>}"
+            if [ "$latest" = "$TAG" ]; then break; fi
+            sleep 10
+          done
+          if [ "$latest" != "$TAG" ]; then
+            echo "::error::releases/latest does not resolve to $TAG (got ${latest:-none}); the updater would not see R2"
+            exit 1
+          fi
+          curl -fsSL "https://github.com/$REPO/releases/latest/download/latest.json" -o /tmp/fetched-latest.json
+          python3 - "$VERSION" <<'PY'
+          import json, sys
+          doc = json.load(open("/tmp/fetched-latest.json"))
+          assert doc["version"] == sys.argv[1], doc["version"]
+          for key in ("windows-x86_64-nsis", "windows-x86_64"):
+              entry = doc["platforms"][key]
+              assert entry["signature"], key
+              assert entry["url"].endswith("-setup.exe"), entry["url"]
+              print(key, "->", entry["url"])
+          print("fetched latest.json OK, version", doc["version"])
+          PY
+
+  rehearsal:
+    name: rehearsal rig (install R1, update to R2)
+    needs: publish-r2
+    runs-on: windows-latest
+    timeout-minutes: 300
+    steps:
+      - name: Checkout rehearsal repo (rig)
+        uses: actions/checkout@v4
+        with:
+          path: rehearsal
+
+      - name: Download R1 artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: rehearsal-r1
+          path: r1
+
+      - name: Run rehearsal rig
+        shell: pwsh
+        run: |
+          $setup = Get-ChildItem 'r1/*-setup.exe' | Select-Object -First 1
+          if (-not $setup) { Write-Host '::error::R1 setup exe not found in artifact'; exit 1 }
+          Write-Host "R1 installer: $($setup.FullName)"
+          & pwsh -NoProfile -File rehearsal/rig.ps1 -SetupExe $setup.FullName -EvidenceDir (Join-Path $env:RUNNER_TEMP 'rehearsal-evidence')
+          exit $LASTEXITCODE
+
+      - name: Upload rehearsal evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rehearsal-evidence
+          path: ${{ runner.temp }}/rehearsal-evidence
+          if-no-files-found: warn
+
+      - name: Uninstall the test install
+        if: always()
+        shell: pwsh
+        run: |
+          Get-Process 'nexora-browser' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+          Start-Sleep 2
+          $uninstaller = Join-Path $env:LOCALAPPDATA 'NEXORA Browser\uninstall.exe'
+          if (Test-Path $uninstaller) {
+            Start-Process $uninstaller -ArgumentList '/S' -Wait | Out-Null
+            Start-Sleep 3
+            Write-Host 'test install removed'
+          }
