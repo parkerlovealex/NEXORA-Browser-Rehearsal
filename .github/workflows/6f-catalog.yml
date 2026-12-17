@@ -70,13 +70,16 @@ jobs:
         run: |
           Get-Process 'nexora-browser' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
           Start-Sleep 2
-          netsh advfirewall firewall delete rule name="S6F-BLOCK-APP" | Out-Null
+          # Rig already disengaged; deleting an absent rule exits
+          # non-zero and must not fail cleanup on a discarded runner.
+          netsh advfirewall firewall delete rule name="S6F-BLOCK-APP" 2>$null | Out-Null
           $uninstaller = Join-Path $env:LOCALAPPDATA 'NEXORA Browser\uninstall.exe'
           if (Test-Path $uninstaller) {
             Start-Process $uninstaller -ArgumentList '/S' -Wait | Out-Null
             Start-Sleep 3
             Write-Host 'test install removed'
           }
+          exit 0
 
   block-6f8:
     name: 6F.8 catalog preservation across app update
@@ -126,3 +129,4 @@ jobs:
             Start-Sleep 3
             Write-Host 'test install removed'
           }
+          exit 0
