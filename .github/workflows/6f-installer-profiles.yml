@@ -1,0 +1,90 @@
+name: NEXORA - Stage 6F installer failure/recovery + profile integrity
+
+# 6F.1 (installer failure + recovery) and 6F.5 (profile integrity
+# SHA-256). One fresh disposable Windows runner per scenario; genuine
+# R1 install from the pinned artifact run and genuine staged R2 from
+# the rehearsal release in every scenario. Induced failures are
+# OS-level (sharing lock / NTFS deny ACL / killing the installer
+# process) and labelled with their mechanism in the evidence.
+# Windows NSIS only; no macOS/Linux claims.
+
+on:
+  workflow_dispatch:
+    inputs:
+      scenario:
+        description: 'Scenario to run (all = four parallel fresh runners)'
+        required: true
+        type: choice
+        default: all
+        options:
+          - all
+          - success
+          - fail-exe-lock
+          - fail-exe-acl
+          - kill-installer
+      build_run_id:
+        description: 'Run ID holding the pinned rehearsal-r1 artifact'
+        required: true
+        default: '50141044721'
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  rig:
+    name: 6F ${{ matrix.scenario }}
+    if: inputs.scenario == 'all' || inputs.scenario == matrix.scenario
+    runs-on: windows-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [success, fail-exe-lock, fail-exe-acl, kill-installer]
+    steps:
+      - name: Checkout rehearsal repo at the exact dispatched commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: rehearsal
+
+      - name: Download pinned R1 artifact from build run
+        uses: actions/download-artifact@v4
+        with:
+          name: rehearsal-r1
+          path: r1
+          run-id: ${{ inputs.build_run_id }}
+          github-token: ${{ github.token }}
+
+      - name: Run 6F rig (${{ matrix.scenario }})
+        shell: pwsh
+        run: |
+          $setup = Get-ChildItem 'r1/*-setup.exe' | Select-Object -First 1
+          if (-not $setup) { Write-Host '::error::R1 setup exe not found in artifact'; exit 1 }
+          Write-Host "R1 installer: $($setup.FullName)"
+          Write-Host "rig commit: ${{ github.sha }}"
+          & pwsh -NoProfile -File rehearsal/rig-6f-installer.ps1 -SetupExe $setup.FullName -Scenario '${{ matrix.scenario }}' -EvidenceDir (Join-Path $env:RUNNER_TEMP 'evidence-6f-${{ matrix.scenario }}')
+          exit $LASTEXITCODE
+
+      - name: Upload 6F evidence (${{ matrix.scenario }})
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: evidence-6f-${{ matrix.scenario }}
+          path: ${{ runner.temp }}/evidence-6f-${{ matrix.scenario }}
+          if-no-files-found: warn
+
+      - name: Uninstall the test install
+        if: always()
+        shell: pwsh
+        run: |
+          Get-Process 'nexora-browser' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+          Start-Sleep 2
+          $exe = Join-Path $env:LOCALAPPDATA 'NEXORA Browser\nexora-browser.exe'
+          if (Test-Path $exe) { & icacls $exe /remove:d "$($env:USERNAME)" | Out-Null }
+          $uninstaller = Join-Path $env:LOCALAPPDATA 'NEXORA Browser\uninstall.exe'
+          if (Test-Path $uninstaller) {
+            Start-Process $uninstaller -ArgumentList '/S' -Wait | Out-Null
+            Start-Sleep 3
+            Write-Host 'test install removed'
+          }
