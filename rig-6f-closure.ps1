@@ -837,6 +837,26 @@ try {
     Save-StateCopy 'state-both-ready.json'
     Label 'both pipelines ready simultaneously: app staged 2.3.1 (not installed), catalog seq6 staged (bundled seq3 still active, pointer absent)'
 
+    # Independence 1: Later on the app leaves the catalog untouched.
+    $catHashBeforeLater = (Get-CatalogSnapshot 'before-later').staged.sha256
+    $s = Read-State
+    if ($s.deferred_version -eq $R2Version) {
+      Note 'deferral already recorded (background prompt answered Later while staging)'
+    } else {
+      Click-Button 'Later' 60 | Out-Null
+      $dl = (Get-Date).AddSeconds(60)
+      while ((Get-Date) -lt $dl -and (Read-State).deferred_version -ne $R2Version) { Start-Sleep 2 }
+      if ((Read-State).deferred_version -ne $R2Version) { Fail 'Later did not persist deferred_version' }
+      Note 'Later persisted deferred_version'
+    }
+    $catAfterLater = Get-CatalogSnapshot 'after-later'
+    if ($catAfterLater.staged.sha256 -ne $catHashBeforeLater) { Fail 'catalog staged record changed when the app was deferred' }
+    if ($catAfterLater.pointer) { Fail 'catalog pointer appeared when the app was deferred' }
+    Assert-CatalogStagedUi 'after-later'
+    if ((Get-ExeVersion) -ne $R1Version) { Fail 'exe version changed after Later (something installed)' }
+    Save-Shot 'ui-05-after-later-catalog-staged.png'
+    Label 'independence: Later (app) left catalog staged record byte-identical, pointer absent, nothing installed'
+
     # Concurrent checks: double-trigger each pipeline's check while
     # both are ready. No duplicate staging, no corruption, no
     # cross-effect; the button disables while its check runs.
@@ -860,26 +880,6 @@ try {
     Assert-AppStaged 'catalog-checks-did-not-touch-app' $false | Out-Null
     Save-Shot 'ui-04-after-concurrent-checks.png'
     Label 'concurrent double-trigger checks on both pipelines: single staged package, catalog staged record intact, no pointer, no cross-effect (duplicate network requests not directly counted - no proxy in rig)'
-
-    # Independence 1: Later on the app leaves the catalog untouched.
-    $catHashBeforeLater = (Get-CatalogSnapshot 'before-later').staged.sha256
-    $s = Read-State
-    if ($s.deferred_version -eq $R2Version) {
-      Note 'deferral already recorded (background prompt answered Later while staging)'
-    } else {
-      Click-Button 'Later' 60 | Out-Null
-      $dl = (Get-Date).AddSeconds(60)
-      while ((Get-Date) -lt $dl -and (Read-State).deferred_version -ne $R2Version) { Start-Sleep 2 }
-      if ((Read-State).deferred_version -ne $R2Version) { Fail 'Later did not persist deferred_version' }
-      Note 'Later persisted deferred_version'
-    }
-    $catAfterLater = Get-CatalogSnapshot 'after-later'
-    if ($catAfterLater.staged.sha256 -ne $catHashBeforeLater) { Fail 'catalog staged record changed when the app was deferred' }
-    if ($catAfterLater.pointer) { Fail 'catalog pointer appeared when the app was deferred' }
-    Assert-CatalogStagedUi 'after-later'
-    if ((Get-ExeVersion) -ne $R1Version) { Fail 'exe version changed after Later (something installed)' }
-    Save-Shot 'ui-05-after-later-catalog-staged.png'
-    Label 'independence: Later (app) left catalog staged record byte-identical, pointer absent, nothing installed'
 
     # Independence 2: Discard catalog leaves the app untouched.
     Click-Button 'Discard downloaded update' 60 | Out-Null
