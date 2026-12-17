@@ -461,11 +461,13 @@ function Invoke-Api($method, $path, $body) {
     $params.ContentType = 'application/json'
   }
   try {
-    return Invoke-RestMethod @params
+    $resp = Invoke-WebRequest @params -SkipHttpErrorCheck
+    if ($resp.StatusCode -ge 400) { Fail "API $method $path failed: HTTP $($resp.StatusCode) $($resp.Content)" }
+    if ($resp.Content) { return ($resp.Content | ConvertFrom-Json) }
+    return $null
   } catch {
-    $detail = ''
-    try { $detail = $_.ErrorDetails.Message } catch {}
-    Fail "API $method $path failed: $($_.Exception.Message) $detail"
+    if ($_.Exception.Message -like 'API *') { throw }
+    Fail "API $method $path failed: $($_.Exception.Message)"
   }
 }
 function Find-ProfileFile($name) {
@@ -596,8 +598,7 @@ try {
     if (-not $fp -or -not $fp.navigator -or -not $fp.navigator.user_agent) { Fail 'GET /fingerprint/new returned no navigator.user_agent' }
     $script:overrideUa = "$($fp.navigator.user_agent) S6E-REHEARSAL-OVERRIDE"
     $fp.navigator.user_agent = $script:overrideUa
-    if (-not $fp.ua_config) { $fp | Add-Member -NotePropertyName ua_config -NotePropertyValue ([pscustomobject]@{}) }
-    $fp.ua_config | Add-Member -NotePropertyName custom_override -NotePropertyValue $true -Force
+    $fp | Add-Member -NotePropertyName ua_config -NotePropertyValue ([pscustomobject]@{ schema_version = 1; mode = 'browser'; selected = $null; custom_override = $true }) -Force
     Invoke-Api 'POST' '/profiles' @{ name = 'S6E Rehearsal'; fingerprint = $fp } | Out-Null
     Note 'profile created via API: S6E Rehearsal (manual UA override)'
 
