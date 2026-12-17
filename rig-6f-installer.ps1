@@ -580,7 +580,7 @@ function Get-HealthFast {
 #            stops a failed install; Retry would loop on the blocker).
 #   kill:    kill every installer process on sight (induced failure,
 #            labelled), end when they are gone plus settle.
-function Watch-Install($label, $mode, $timeoutSec) {
+function Watch-Install($label, $mode, $timeoutSec, $confirmElement) {
   $t0 = Get-Date
   $tracked = @{}   # pid -> @{proc; name; path; bornMs; exitCode; diedMs}
   $events = @()
@@ -594,6 +594,7 @@ function Watch-Install($label, $mode, $timeoutSec) {
   $lastDialogCheck = [DateTime]::MinValue
   $deadline = $t0.AddSeconds($timeoutSec)
   $result = $null
+  $confirmClicked = $false
   while ((Get-Date) -lt $deadline) {
     $nowMs = [int]((Get-Date) - $t0).TotalMilliseconds
     $procs = [System.Diagnostics.Process]::GetProcesses()
@@ -610,6 +611,7 @@ function Watch-Install($label, $mode, $timeoutSec) {
       if (-not $tracked.ContainsKey($p.Id)) {
         $path = $null
         try { $path = $p.MainModule.FileName } catch {}
+        try { $null = $p.Handle } catch {}  # pin handle so ExitCode stays readable
         $tracked[$p.Id] = @{ proc = $p; name = $name; path = $path; bornMs = $nowMs; kind = $(if ($isApp) { 'app' } else { 'installer' }); exitCode = $null; diedMs = $null }
         $events += [ordered]@{ ms = $nowMs; event = 'birth'; kind = $tracked[$p.Id].kind; pid = $p.Id; name = $name; path = $path }
         Note "watch[$label] +${nowMs}ms birth $($tracked[$p.Id].kind) pid=$($p.Id) name=$name path=$path"
@@ -630,7 +632,7 @@ function Watch-Install($label, $mode, $timeoutSec) {
       $t = $tracked[$pidKey]
       if ($null -eq $t.diedMs -and -not $seenNow.ContainsKey($pidKey)) {
         $t.diedMs = $nowMs
-        try { if ($t.proc.HasExited) { $t.exitCode = $t.proc.ExitCode } } catch {}
+        try { if ($t.proc.WaitForExit(0)) { $t.exitCode = $t.proc.ExitCode } } catch {}
         $events += [ordered]@{ ms = $nowMs; event = 'death'; kind = $t.kind; pid = $pidKey; name = $t.name; exitCode = $t.exitCode }
         Note "watch[$label] +${nowMs}ms death $($t.kind) pid=$pidKey name=$($t.name) exitCode=$($t.exitCode)"
       }
@@ -691,6 +693,13 @@ function Watch-Install($label, $mode, $timeoutSec) {
         }
       }
     }
+    if ($confirmElement -and -not $confirmClicked) {
+      $confirmClicked = $true
+      $events += [ordered]@{ ms = $nowMs; event = 'confirm-clicked' }
+      Note "watch[$label] +${nowMs}ms clicking Restart now confirmation (watch already running)"
+      [void](Invoke-Element $confirmElement)
+      Note "watch[$label] confirmation invoke returned at +$([int]((Get-Date) - $t0).TotalMilliseconds)ms"
+    }
     # end conditions
     if ($mode -eq 'success' -and $null -ne $healthR2Ms -and
         (($installerSeen -and $installerCount -eq 0) -or ($nowMs - $healthR2Ms -gt 15000))) {
@@ -709,7 +718,7 @@ function Watch-Install($label, $mode, $timeoutSec) {
   $procsSummary = @()
   foreach ($pidKey in $tracked.Keys) {
     $t = $tracked[$pidKey]
-    if ($null -eq $t.exitCode) { try { if ($t.proc.HasExited) { $t.exitCode = $t.proc.ExitCode } } catch {} }
+    if ($null -eq $t.exitCode) { try { if ($t.proc.WaitForExit(0)) { $t.exitCode = $t.proc.ExitCode } } catch {} }
     $procsSummary += [ordered]@{ pid = $pidKey; kind = $t.kind; name = $t.name; path = $t.path; bornMs = $t.bornMs; diedMs = $t.diedMs; exitCode = $t.exitCode }
   }
   $watch = [ordered]@{
@@ -839,6 +848,7 @@ function Open-UpdatesCardRaw($label) {
   Click-Button 'Updates' 90 | Out-Null
   $el = Wait-Element 'Update status' 90
   if (-not $el) { Dump-Tree "uia-updates-open-fail-$label.txt"; Save-Shot "fail-updates-open-$label.png"; Fail "${label}: Updates card did not open" }
+  Dismiss-Tips
   Note "${label}: Settings -> Updates open (raw, no prompt answered)"
 }
 function Get-ExeHash {
@@ -947,8 +957,15 @@ function Relaunch-R1($label) {
   if (-not (Wait-Gate 600)) { Save-Shot "fail-$label-gate.png"; Dump-Tree "uia-$label-gate-fail.txt"; Fail "${label}: main UI did not return" }
   Dismiss-WhatsNew
 }
-function Click-RestartNow($label) {
-  # From the open Updates card: Restart now + confirmation modal.
+function Dismiss-Tips {
+  if (Test-TextPresent "Don't show tips") {
+    try { Click-Button "Don't show tips" 15 | Out-Null; Note 'tips overlay dismissed' } catch {}
+  }
+}
+function Prepare-RestartNow($label) {
+  # From the open Updates card: click Restart now, wait for the
+  # confirmation modal, return its Restart now button element so the
+  # process watcher can click it with the watch already running.
   $running = Invoke-Api 'GET' '/running' $null
   $runningCount = 0
   if ($null -ne $running) {
@@ -962,8 +979,18 @@ function Click-RestartNow($label) {
   $modal = Wait-Element $title 60
   if (-not $modal) { Save-Shot "fail-$label-no-modal.png"; Dump-Tree "uia-$label-no-modal.txt"; Fail "${label}: Restart now confirmation modal did not appear" }
   Save-Shot "ui-$label-restart-confirm.png"
-  Click-ButtonAfterText $title 'Restart now' 60 | Out-Null
-  Note "${label}: Restart now confirmation accepted at $(Get-Date -Format HH:mm:ss.fff)"
+  $root = Get-Root
+  $seen = $false
+  foreach ($el in (All-Elements $root)) {
+    try {
+      if ($el.Current.Name -eq $title) { $seen = $true; continue }
+      if ($seen -and $el.Current.Name -eq 'Restart now' -and $el.Current.ControlType -eq [System.Windows.Automation.ControlType]::Button) {
+        Note "${label}: confirmation modal ready; watcher will click Restart now"
+        return $el
+      }
+    } catch {}
+  }
+  Fail "${label}: modal Restart now button not found"
 }
 function Assert-StagingCleaned($label) {
   $deadline = (Get-Date).AddSeconds(300)
@@ -1279,8 +1306,8 @@ try {
     }
 
     Run-Phase '5-restart-now-success' {
-      Click-RestartNow 'success'
-      $watch = Watch-Install 'success' 'success' 600
+      $confirmBtn = Prepare-RestartNow 'success'
+      $watch = Watch-Install 'success' 'success' 600 $confirmBtn
       $script:summary.observations['watch_success'] = $watch
       if ($watch.result -ne 'health-r2') {
         Save-Shot 'fail-success-watch.png'; Record-State 'success-watch-fail' | Out-Null
@@ -1310,23 +1337,23 @@ try {
         $id = $script:profiles[$key].id
         $stored = Invoke-Api 'GET' "/profiles/$id" $null
         ($stored | ConvertTo-Json -Depth 12) | Set-Content (Join-Path $ev "profile-$key-after.json")
-        Note "profile $key after: name=$($stored.name) proxy_id=$($stored._meta.proxy_id) folder=$($stored._meta.folder) extensions=$($stored.extensions -join ',')"
+        Note "profile $key after: name=$($stored.name) proxy_id=$($stored._meta.proxy_id) folder=$($stored._meta.folder) extensions=$($stored._meta.extensions -join ',')"
       }
       $full = Invoke-Api 'GET' "/profiles/$($script:profiles['full'].id)" $null
       if ($full.navigator.user_agent -ne $script:overrideUa) { Fail "UA override not preserved verbatim after update: $($full.navigator.user_agent)" }
       if ($full.ua_config.custom_override -ne $true) { Fail 'UA custom_override flag lost after update' }
       if ($full._meta.proxy_id -ne $script:proxyId) { Fail "proxy binding lost after update: $($full._meta.proxy_id) != $($script:proxyId)" }
-      if (@($full.extensions) -notcontains $script:extensionId) { Fail 'extension binding lost after update' }
+      if (@($full._meta.extensions) -notcontains $script:extensionId) { Fail 'extension binding lost after update' }
       Note 'full profile: UA override verbatim, proxy binding and extension binding preserved'
-      $proxyList = Invoke-Api 'GET' '/proxies' $null
+      $proxyList = @(Invoke-Api 'GET' '/proxies' $null)
       ($proxyList | ConvertTo-Json -Depth 6) | Set-Content (Join-Path $ev 'proxies-after.json')
       if (@($proxyList | ForEach-Object { $_.id }) -notcontains $script:proxyId) { Fail 'stored proxy missing after update' }
-      $extList = Invoke-Api 'GET' '/extensions' $null
+      $extList = @(Invoke-Api 'GET' '/extensions' $null)
       ($extList | ConvertTo-Json -Depth 6) | Set-Content (Join-Path $ev 'extensions-after.json')
       $extAfter = @($extList | Where-Object { $_.id -eq $script:extensionId })
       if ($extAfter.Count -ne 1 -or $extAfter[0].version -ne '1.2.3') { Fail 'extension library entry not preserved after update' }
       Note "extension preserved: $($extAfter[0].name) $($extAfter[0].version)"
-      $bmList = Invoke-Api 'GET' '/bookmarks' $null
+      $bmList = @(Invoke-Api 'GET' '/bookmarks' $null)
       ($bmList | ConvertTo-Json -Depth 6) | Set-Content (Join-Path $ev 'bookmarks-after.json')
       $bmUrls = @($bmList | ForEach-Object { $_.url })
       if ($bmUrls -notcontains 'https://example.com/s6f-folder-bookmark' -or $bmUrls -notcontains 'https://example.org/s6f-global-bookmark') {
@@ -1406,8 +1433,8 @@ try {
     }
 
     Run-Phase '5-restart-now-blocked' {
-      Click-RestartNow 'blocked'
-      $watch = Watch-Install 'blocked' 'failure' 420
+      $confirmBtn = Prepare-RestartNow 'blocked'
+      $watch = Watch-Install 'blocked' 'failure' 420 $confirmBtn
       $script:summary.observations['watch_blocked'] = $watch
       Save-Shot 'ui-blocked-after-installer.png'
       $rec = Record-State 'blocked-after'
@@ -1476,8 +1503,8 @@ try {
         Note "icacls remove-deny output: $out"
         $script:aclApplied = $false
       }
-      Click-RestartNow 'retry'
-      $watch = Watch-Install 'retry' 'success' 600
+      $confirmBtn = Prepare-RestartNow 'retry'
+      $watch = Watch-Install 'retry' 'success' 600 $confirmBtn
       $script:summary.observations['watch_retry'] = $watch
       if ($watch.result -ne 'health-r2') {
         Save-Shot 'fail-retry-watch.png'; Record-State 'retry-watch-fail' | Out-Null
@@ -1504,8 +1531,8 @@ try {
     Run-Phase '4-restart-now-kill-installer' {
       Note "induced failure mechanism: $($script:summary.observations['induced_failure_mechanism'])"
       $script:exeHashBeforeKill = Get-ExeHash
-      Click-RestartNow 'kill'
-      $watch = Watch-Install 'kill' 'kill' 420
+      $confirmBtn = Prepare-RestartNow 'kill'
+      $watch = Watch-Install 'kill' 'kill' 420 $confirmBtn
       $script:summary.observations['watch_kill'] = $watch
       Save-Shot 'ui-kill-after.png'
       $rec = Record-State 'kill-after'
@@ -1604,8 +1631,8 @@ try {
         Note 'retry not applicable: install had genuinely completed'
         return
       }
-      Click-RestartNow 'kill-retry'
-      $watch = Watch-Install 'kill-retry' 'success' 600
+      $confirmBtn = Prepare-RestartNow 'kill-retry'
+      $watch = Watch-Install 'kill-retry' 'success' 600 $confirmBtn
       $script:summary.observations['watch_kill_retry'] = $watch
       if ($watch.result -ne 'health-r2') { Fail "kill-retry: watcher result $($watch.result)" }
       Assert-HealthVersion $R2Version 'kill-retry' | Out-Null
