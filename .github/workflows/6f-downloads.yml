@@ -1,0 +1,371 @@
+# NEXORA - Stage 6F.2 interrupted downloads (+ download-side 6F.7)
+#
+# Lives in the rehearsal repo as .github/workflows/6f-downloads.yml,
+# with rig-6f-downloads.ps1 and rig-6f-server.py at the repo root.
+# Manual dispatch only, disposable Windows runners only.
+#
+# What it proves, in the installed app: interrupted / mutated /
+# truncated / oversized update downloads never become ready or
+# installed, failures are recorded and shown honestly, recovery
+# works without deleting profiles, and concurrent check/download
+# cannot corrupt staging. The app under test is R1 2.3.0 built from
+# the pinned production commit with ONLY version, updater endpoint
+# and updater pubkey overlaid (asserted in the build): endpoint is a
+# loopback server on the runner (rig-6f-server.py) and the key is
+# the rehearsal key, so production trust is never involved. The
+# loopback HTTP endpoint needs the updater's
+# dangerousInsecureTransportProtocol flag; that flag exists only in
+# this rehearsal build, is asserted by the overlay step, and the
+# endpoint is 127.0.0.1 only. The package served is the genuine
+# rehearsal R2 2.3.1 setup exe from this repo's v2.3.1-rehearsal
+# release, mutated per scenario by the server. Nothing is published;
+# the R2 release is only read. No Restart now is ever clicked.
+name: NEXORA - Stage 6F.2 interrupted downloads
+
+on:
+  workflow_dispatch:
+    inputs:
+      app_sha:
+        description: 'Exact parkerlovealex/NEXORA-Browser commit to build R1 from'
+        required: true
+        default: '2d486bfd5a5c627fe4f9e54c0e52173b70c421c8'
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: stage6f-downloads
+  cancel-in-progress: false
+
+env:
+  APP_REPO: parkerlovealex/NEXORA-Browser
+  REHEARSAL_REPO: parkerlovealex/NEXORA-Browser-Rehearsal
+  R1_VERSION: '2.3.0'
+  R2_VERSION: '2.3.1'
+  R2_TAG: v2.3.1-rehearsal
+
+jobs:
+  build-r1-local:
+    name: build R1 2.3.0 (loopback endpoint, rehearsal key)
+    runs-on: windows-latest
+    timeout-minutes: 180
+    steps:
+      - name: Checkout rehearsal repo (scripts)
+        uses: actions/checkout@v4
+        with:
+          path: rehearsal
+
+      - name: Checkout app repo at the pinned commit
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.APP_REPO }}
+          ref: ${{ inputs.app_sha }}
+          path: app
+
+      - name: Verify checked-out app commit
+        shell: bash
+        working-directory: app
+        env:
+          EXPECTED_SHA: ${{ inputs.app_sha }}
+        run: |
+          if ! [[ "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::app_sha input is not a 40-character lowercase hex SHA"
+            exit 1
+          fi
+          actual=$(git rev-parse HEAD)
+          echo "checked out: $actual"
+          if [ "$actual" != "$EXPECTED_SHA" ]; then
+            echo "::error::checkout is not the pinned commit"
+            exit 1
+          fi
+
+      # Isolation assertions + overlay, same discipline as overlay.py
+      # (6E) with the endpoint pointed at the runner loopback server
+      # instead of the rehearsal release. Fails the build if the
+      # checkout is not production-configured exactly, or if any
+      # production trust string survives the overlay.
+      - name: Overlay version/loopback-endpoint/rehearsal-pubkey (isolation asserted)
+        shell: bash
+        env:
+          TARGET_VERSION: ${{ env.R1_VERSION }}
+        run: |
+          python - <<'PY'
+          import hashlib, json, os, re, sys
+          from pathlib import Path
+          PROD_ENDPOINT = "https://github.com/parkerlovealex/NEXORA-Browser/releases/latest/download/latest.json"
+          PROD_PUBKEY_SHA256 = "d25e34421bca307b8cc2d5669c9416dbb9f79d109f98aab2c098ef7953a16660"
+          LOCAL_ENDPOINT = "http://127.0.0.1:8799/latest.json"
+          REHEARSAL_PUBKEY = ("dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDczQ0VBRTE3OTlGMTBCQTgK"
+                              "UldTb0MvR1pGNjdPYzkwUHIxUlM2N0FSZXg1VlkwTzY5b0ZmKzZQQk9JS0hDTGtyUzdCaGcyQjIK")
+          version = os.environ["TARGET_VERSION"]
+          app = Path("app")
+          conf_path = app / "src-tauri" / "tauri.conf.json"
+          pkg_path = app / "package.json"
+          cargo_path = app / "src-tauri" / "Cargo.toml"
+          conf = json.loads(conf_path.read_text(encoding="utf-8"))
+          pkg = json.loads(pkg_path.read_text(encoding="utf-8"))
+          cargo = cargo_path.read_text(encoding="utf-8")
+          def fail(msg):
+              print(f"::error::overlay-6f: {msg}", file=sys.stderr); sys.exit(1)
+          def sha(s): return hashlib.sha256(s.encode()).hexdigest()
+          def cargo_version(text):
+              section = None
+              for line in text.splitlines():
+                  t = line.strip()
+                  if t.startswith("[") and t.endswith("]"): section = t; continue
+                  if section == "[package]":
+                      m = re.match(r'version\s*=\s*"([^"]+)"', t)
+                      if m: return m.group(1)
+              fail("Cargo.toml: no [package] version")
+          updater = conf.get("plugins", {}).get("updater", {})
+          if updater.get("endpoints") != [PROD_ENDPOINT]:
+              fail(f"pre-overlay endpoints are not production exactly: {updater.get('endpoints')!r}")
+          prod_pubkey = updater.get("pubkey", "")
+          if sha(prod_pubkey) != PROD_PUBKEY_SHA256:
+              fail("pre-overlay pubkey is not the production key")
+          if updater.get("requireSignedVersion") is not True:
+              fail("pre-overlay requireSignedVersion is not true")
+          if updater.get("windows", {}).get("installMode") != "passive":
+              fail("pre-overlay windows.installMode is not passive")
+          if conf.get("bundle", {}).get("createUpdaterArtifacts") is not True:
+              fail("pre-overlay createUpdaterArtifacts is not true")
+          if "dangerousInsecureTransportProtocol" in updater:
+              fail("pre-overlay config already carries dangerousInsecureTransportProtocol")
+          base = {conf.get("version"), pkg.get("version"), cargo_version(cargo)}
+          if len(base) != 1:
+              fail(f"pre-overlay versions disagree: {base}")
+          print(f"overlay-6f: isolation OK (production config, base version {base.pop()})")
+          conf["version"] = version
+          updater["endpoints"] = [LOCAL_ENDPOINT]
+          updater["pubkey"] = REHEARSAL_PUBKEY
+          # Loopback HTTP only, rehearsal build only: the updater
+          # refuses plain HTTP endpoints without this flag.
+          updater["dangerousInsecureTransportProtocol"] = True
+          conf_path.write_text(json.dumps(conf, indent=2) + "\n", encoding="utf-8")
+          pkg["version"] = version
+          pkg_path.write_text(json.dumps(pkg, indent=2) + "\n", encoding="utf-8")
+          section, out, done = None, [], False
+          for line in cargo.splitlines(keepends=True):
+              t = line.strip()
+              if t.startswith("[") and t.endswith("]"): section = t
+              if not done and section == "[package]":
+                  line, n = re.subn(r'^(version\s*=\s*")[^"]+(")', rf"\g<1>{version}\g<2>", line, count=1)
+                  done = bool(n)
+              out.append(line)
+          if not done: fail("Cargo.toml: could not rewrite [package] version")
+          cargo_path.write_text("".join(out), encoding="utf-8")
+          conf2 = json.loads(conf_path.read_text(encoding="utf-8"))
+          up2 = conf2["plugins"]["updater"]
+          if up2.get("endpoints") != [LOCAL_ENDPOINT]: fail("post-overlay endpoint wrong")
+          if up2.get("pubkey") != REHEARSAL_PUBKEY: fail("post-overlay pubkey is not the rehearsal key")
+          if up2.get("dangerousInsecureTransportProtocol") is not True: fail("post-overlay insecure-transport flag missing")
+          if up2.get("requireSignedVersion") is not True: fail("post-overlay requireSignedVersion changed")
+          text = conf_path.read_text(encoding="utf-8")
+          if PROD_ENDPOINT in text or "parkerlovealex/NEXORA-Browser/" in text:
+              fail("production endpoint still present in tauri.conf.json")
+          if prod_pubkey in text: fail("production pubkey still present in tauri.conf.json")
+          print(f"overlay-6f: version -> {version}, endpoint -> {LOCAL_ENDPOINT}, pubkey -> rehearsal key")
+          print("overlay-6f: POST-OVERLAY ASSERTIONS PASS")
+          PY
+
+      - name: Set up Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            app/package-lock.json
+            app/ui-kit/package-lock.json
+
+      - name: Set up Rust (stable, x86_64-pc-windows-msvc)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo registry + build target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            app/src-tauri/target
+          key: 6f-downloads-win-x64-cargo-${{ hashFiles('app/src-tauri/Cargo.lock') }}
+          restore-keys: |
+            6f-downloads-win-x64-cargo-
+            rehearsal-win-x64-cargo-r1-
+            rehearsal-win-x64-cargo-
+
+      - name: npm ci (locked CLI 2.13.0)
+        working-directory: app
+        run: npm ci
+
+      - name: Verify locked Tauri CLI version
+        shell: bash
+        working-directory: app
+        run: |
+          v=$(node -p "require('./node_modules/@tauri-apps/cli/package.json').version")
+          echo "tauri CLI: $v"
+          if [ "$v" != "2.13.0" ]; then
+            echo "::error::locked CLI is $v, expected 2.13.0"
+            exit 1
+          fi
+
+      - name: Verify catalog integrity (source)
+        shell: bash
+        working-directory: app
+        run: node scripts/verify-catalog-integrity.mjs public/catalog
+
+      - name: Build frontend (catalog guard)
+        working-directory: app
+        run: npm run build
+
+      - name: Verify catalog integrity (dist)
+        shell: bash
+        working-directory: app
+        run: node scripts/verify-catalog-integrity.mjs dist/catalog
+
+      - name: Clean stale bundles
+        shell: bash
+        working-directory: app
+        run: rm -rf "src-tauri/target/x86_64-pc-windows-msvc/release/bundle"
+
+      - name: Purge stale vault-check helper artifacts
+        shell: bash
+        working-directory: app
+        run: find "src-tauri/target/x86_64-pc-windows-msvc" -name 'nm_vault_check*' -exec rm -rf {} + 2>/dev/null || true
+
+      - name: Build Tauri NSIS bundle (rehearsal-signed)
+        shell: bash
+        working-directory: app
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ''
+        run: |
+          if [ -z "$TAURI_SIGNING_PRIVATE_KEY" ]; then
+            echo "::error::TAURI_SIGNING_PRIVATE_KEY secret is not set in the rehearsal repo"
+            exit 1
+          fi
+          npx tauri build --target x86_64-pc-windows-msvc --bundles nsis
+
+      - name: Collect installer + signature, verify signed version
+        shell: bash
+        run: |
+          set -euo pipefail
+          bundle="app/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis"
+          ls -la "$bundle"
+          mapfile -t setups < <(find "$bundle" -maxdepth 1 -name '*-setup.exe')
+          if [ "${#setups[@]}" -ne 1 ]; then
+            echo "::error::expected exactly one NSIS setup exe, found ${#setups[@]}"
+            exit 1
+          fi
+          setup="${setups[0]}"
+          sig="$setup.sig"
+          if [ ! -f "$sig" ]; then
+            echo "::error::updater signature missing beside the installer: $sig"
+            exit 1
+          fi
+          size=$(stat -c%s "$setup")
+          echo "installer: $setup ($size bytes)"
+          if [ "$size" -lt 5242880 ]; then
+            echo "::error::installer is implausibly small: $size bytes"
+            exit 1
+          fi
+          python rehearsal/overlay.py --check-sig "$sig" --version "$R1_VERSION"
+          mkdir -p out
+          cp "$setup" out/
+          cp "$sig" out/
+          (cd out && sha256sum -- * > SHA256SUMS.txt && cat SHA256SUMS.txt)
+          {
+            echo "version=$R1_VERSION"
+            echo "app_sha=${{ inputs.app_sha }}"
+            echo "endpoint=http://127.0.0.1:8799/latest.json"
+            echo "installer=$(basename "$setup")"
+          } > out/BUILD-INFO.txt
+          cat out/BUILD-INFO.txt
+
+      - name: Upload R1 local-endpoint artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: 6f-r1-local
+          path: out
+          if-no-files-found: error
+
+  rig:
+    name: 6F.2 downloads rig (installed R1, local server)
+    needs: build-r1-local
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - name: Checkout rehearsal repo (rig)
+        uses: actions/checkout@v4
+        with:
+          path: rehearsal
+
+      - name: Download R1 local-endpoint artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: 6f-r1-local
+          path: r1
+
+      - name: Fetch genuine R2 package + latest.json from the rehearsal release (read-only)
+        shell: bash
+        env:
+          TAG: ${{ env.R2_TAG }}
+          REPO: ${{ env.REHEARSAL_REPO }}
+        run: |
+          set -euo pipefail
+          mkdir -p r2
+          curl -fsSL "https://github.com/$REPO/releases/download/$TAG/latest.json" -o r2/latest.json
+          setup_url=$(python -c "import json; print(json.load(open('r2/latest.json'))['platforms']['windows-x86_64-nsis']['url'])")
+          echo "R2 package URL: $setup_url"
+          curl -fsSL "$setup_url" -o r2/r2-setup.exe
+          ls -la r2
+          sha256sum r2/r2-setup.exe r2/latest.json
+          python - <<'PY'
+          import json
+          doc = json.load(open("r2/latest.json"))
+          assert doc["version"] == "2.3.1", doc["version"]
+          assert doc["platforms"]["windows-x86_64-nsis"]["signature"]
+          print("R2 latest.json OK, version", doc["version"])
+          PY
+
+      - name: Set up Python 3.12 (local update server)
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Run 6F.2 downloads rig
+        shell: pwsh
+        run: |
+          $setup = Get-ChildItem 'r1/*-setup.exe' | Select-Object -First 1
+          if (-not $setup) { Write-Host '::error::R1 setup exe not found in artifact'; exit 1 }
+          Write-Host "R1 installer: $($setup.FullName)"
+          & pwsh -NoProfile -File rehearsal/rig-6f-downloads.ps1 `
+            -SetupExe $setup.FullName `
+            -R2Package (Resolve-Path 'r2/r2-setup.exe').Path `
+            -R2LatestJson (Resolve-Path 'r2/latest.json').Path `
+            -ServerScript (Resolve-Path 'rehearsal/rig-6f-server.py').Path `
+            -EvidenceDir (Join-Path $env:RUNNER_TEMP '6f-downloads-evidence')
+          exit $LASTEXITCODE
+
+      - name: Upload 6F.2 evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: 6f-downloads-evidence
+          path: ${{ runner.temp }}/6f-downloads-evidence
+          if-no-files-found: warn
+
+      - name: Uninstall the test install
+        if: always()
+        shell: pwsh
+        run: |
+          Get-Process 'nexora-browser' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+          Start-Sleep 2
+          $uninstaller = Join-Path $env:LOCALAPPDATA 'NEXORA Browser\uninstall.exe'
+          if (Test-Path $uninstaller) {
+            Start-Process $uninstaller -ArgumentList '/S' -Wait | Out-Null
+            Start-Sleep 3
+            Write-Host 'test install removed'
+          }
