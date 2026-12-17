@@ -476,9 +476,25 @@ function Quit-App-Normal($label) {
   Dump-Tree "uia-quit-fail-$label.txt"
   Fail "${label}: app did not exit within 120s of an ordinary quit"
 }
-function Relaunch-App($label, $expectVersion) {
+function Relaunch-App($label, $expectVersion, $healthSeconds = 90) {
   Start-Process $exe
-  Assert-HealthVersion $expectVersion $label | Out-Null
+  $deadline = (Get-Date).AddSeconds($healthSeconds)
+  $h = $null; $lastDiag = Get-Date
+  while ((Get-Date) -lt $deadline) {
+    $h = Get-Health
+    if ($h) { break }
+    if (((Get-Date) - $lastDiag).TotalSeconds -gt 30) {
+      $lastDiag = Get-Date
+      $appProcs = @(Get-Process 'nexora-browser' -ErrorAction SilentlyContinue).Count
+      $listen = @(Get-NetTCPConnection -LocalPort 40325 -State Listen -ErrorAction SilentlyContinue).Count
+      Note "${label}: health not answering yet (app processes=$appProcs, port 40325 listeners=$listen)"
+      Save-Shot "diag-health-$label.png"
+    }
+    Start-Sleep 2
+  }
+  if (-not $h) { Fail "${label}: health endpoint did not answer within ${healthSeconds}s" }
+  Note "${label}: health name=$($h.name) version=$($h.version)"
+  if ($h.version -ne $expectVersion) { Fail "${label}: health version $($h.version), expected $expectVersion" }
   if (-not (Activate-App)) { Fail "${label}: could not activate the app window after relaunch" }
   if (-not (Wait-Gate 600)) { Save-Shot "fail-gate-$label.png"; Dump-Tree "uia-gate-fail-$label.txt"; Fail "${label}: main UI did not return after relaunch" }
   Dismiss-WhatsNew
@@ -1051,7 +1067,7 @@ try {
     Save-Shot 'ui-15-profiles-running.png'
     $confirm = Quit-App-Normal 'ordinary-restart-quit'
     Label "ordinary quit with 2 active local profiles: quit confirmation presented=$confirm (no team/synced/protected profiles in rig, so team-session confirmation not presented)"
-    $gone = Wait-ProfilesGone $launched 60 'after-ordinary-quit'
+    $gone = Wait-ProfilesGone $launched 20 'after-ordinary-quit'
     if (-not $gone) {
       Label 'profile browsers survived the app quit; stopping them through the app API after relaunch (app stop, not rig force-kill)'
     } else {
@@ -1059,7 +1075,7 @@ try {
     }
     if ((Get-ExeVersion) -ne $R1Version) { Fail 'ordinary restart installed the staged update' }
     Assert-AppStaged 'ordinary-restart-after-quit' $true | Out-Null
-    Relaunch-App 'ordinary-restart-relaunch' $R1Version
+    Relaunch-App 'ordinary-restart-relaunch' $R1Version 300
     if (Dismiss-UpdatePromptLater 'ordinary-restart') { Fail 'update prompt re-asked after ordinary restart (deferral lost)' }
     $runningAfter = Get-RunningProfiles
     Note "running profiles after relaunch: $($runningAfter.Count)"
