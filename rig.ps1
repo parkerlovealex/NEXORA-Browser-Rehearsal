@@ -181,7 +181,9 @@ function Get-ExeVersion {
   try {
     $v = (Get-Item $exe).VersionInfo.FileVersion
     if (-not $v) { return $null }
-    return ($v -replace '\.0$', '')
+    $parts = @($v.Trim() -split '\.')
+    while ($parts.Count -lt 3) { $parts += '0' }
+    return ($parts[0..2] -join '.')
   } catch { return $null }
 }
 function Assert-HealthVersion($expect, $label) {
