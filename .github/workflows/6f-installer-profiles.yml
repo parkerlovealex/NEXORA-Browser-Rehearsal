@@ -32,15 +32,30 @@ permissions:
   actions: read
 
 jobs:
+  prep:
+    name: pick scenarios
+    runs-on: ubuntu-latest
+    outputs:
+      scenarios: ${{ steps.pick.outputs.scenarios }}
+    steps:
+      - id: pick
+        shell: bash
+        run: |
+          if [ "${{ inputs.scenario }}" = "all" ]; then
+            echo 'scenarios=["success","fail-exe-lock","fail-exe-acl","kill-installer"]' >> "$GITHUB_OUTPUT"
+          else
+            echo 'scenarios=["${{ inputs.scenario }}"]' >> "$GITHUB_OUTPUT"
+          fi
+
   rig:
     name: 6F ${{ matrix.scenario }}
-    if: inputs.scenario == 'all' || inputs.scenario == matrix.scenario
+    needs: prep
     runs-on: windows-latest
     timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
-        scenario: [success, fail-exe-lock, fail-exe-acl, kill-installer]
+        scenario: ${{ fromJSON(needs.prep.outputs.scenarios) }}
     steps:
       - name: Checkout rehearsal repo at the exact dispatched commit
         uses: actions/checkout@v4
