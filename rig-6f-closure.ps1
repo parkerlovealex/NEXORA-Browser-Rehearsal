@@ -1232,6 +1232,10 @@ try {
     Save-Shot 'ui-21-three-profiles-running.png'
     $tl = New-Timeline 'timeline-closure.txt'
     Timeline-Sample $tl $launched 'pre-click' | Out-Null
+    # Profile browser windows steal foreground; mouse clicks must
+    # land on the launcher, so bring it forward first.
+    if (-not (Activate-App)) { Fail 'could not activate launcher window before double Restart now' }
+    Start-Sleep 1
     Double-Click-Button 'Restart now' 60 | Out-Null
     $title = "NEXORA Browser $R2Version is available"
     if (-not (Wait-Element $title 60)) { Save-Shot 'fail-closure-no-modal.png'; Dump-Tree 'uia-closure-no-modal.txt'; Fail 'Restart now confirmation modal did not appear (closure scenario)' }
@@ -1243,6 +1247,7 @@ try {
     }
     Label 'restart confirmation names all 3 running profiles; no unsaved-changes or team-session confirmation was presented before it (none exist in rig state - those paths NOT VERIFIED here)'
     $tConfirm = Get-Date
+    if (-not (Activate-App)) { Fail 'could not activate launcher window before modal double-click' }
     Double-Click-ButtonAfterText $title 'Restart now' 60 | Out-Null
     Note "closure: confirmation double-clicked at $($tConfirm.ToString('HH:mm:ss.fff')); timeline polling"
     $profilesGoneMs = $null; $installerFirstMs = $null; $installerPids = @{}
