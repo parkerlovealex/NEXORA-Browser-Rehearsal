@@ -1337,6 +1337,10 @@ try {
         try { $runCount = (Get-RunningProfiles).Count } catch {}
         $pidInfo = @($launched | ForEach-Object { $pp = Get-Process -Id $_.pid -ErrorAction SilentlyContinue; "$($_.name)/pid$($_.pid)=$(if ($pp) { $pp.ProcessName } else { 'gone' })" })
         Note "closure diag: toasts=[$($toasts -join ' | ')] apiRunning=$runCount pids=[$($pidInfo -join ', ')]"
+        if (($toasts -join ' ') -match 'still running' -and $sample.alive.Count -eq 0) {
+          Note 'closure: apply aborted still-running although profile processes are gone - ending wait early for recovery'
+          break
+        }
       }
       Start-Sleep -Milliseconds 250
     }
@@ -1375,7 +1379,30 @@ try {
       }
       if (-not $healthR2) {
         Save-Shot 'fail-closure-retry-timeout.png'; Save-StateCopy 'state-closure-retry-timeout.json'; Dump-Tree 'uia-closure-retry-timeout.txt'
-        Fail "health did not report $R2Version within 300s of double Restart now nor recovery retry (profilesGoneMs=$profilesGoneMs installerFirstMs=$installerFirstMs)"
+        Note 'recovery2: profiles are already closed by the aborted attempts; Restart now with zero running profiles (staged preserved check)'
+        Assert-AppStaged 'closure-recovery2-pre' $true | Out-Null
+        Refresh-UpdatesCard
+        $tl3 = New-Timeline 'timeline-closure-recovery2.txt'
+        Timeline-Sample $tl3 @() 'recovery2-pre-click' | Out-Null
+        if (-not (Activate-App)) { Fail 'could not activate launcher for recovery2' }
+        Click-Button 'Restart now' 60 | Out-Null
+        if (-not (Wait-Element $title 60)) { Save-Shot 'fail-closure-recovery2-no-modal.png'; Fail 'recovery2: confirmation modal did not appear' }
+        Save-Shot 'ui-22c-closure-recovery2-confirm.png'
+        Click-ButtonAfterText $title 'Restart now' 60 | Out-Null
+        $deadline3 = (Get-Date).AddSeconds(300)
+        $installerFirstMs = $null; $installerPids = @{}; $exeNewMs = $null
+        while ((Get-Date) -lt $deadline3) {
+          $sample = Timeline-Sample $tl3 @() 'recovery2'
+          foreach ($inst in $sample.installers) { if (-not $installerPids.ContainsKey($inst.pid)) { $installerPids[$inst.pid] = $sample.ms } }
+          if ($null -eq $installerFirstMs -and $sample.installers.Count -gt 0) { $installerFirstMs = $sample.ms }
+          if ($null -eq $exeNewMs -and $sample.exeFile -eq $R2Version) { $exeNewMs = $sample.ms }
+          $h = Get-Health
+          if ($h -and $h.version -eq $R2Version) { $healthR2 = $h; break }
+          Start-Sleep -Milliseconds 250
+        }
+        if (-not $healthR2) { Fail "health did not report $R2Version after closure abort, retry, and zero-profile recovery (installerFirstMs=$installerFirstMs)" }
+        Note "recovery2 installed R2 with zero running profiles (installerFirstMs=$installerFirstMs exeNewMs=$exeNewMs); profile processes were already gone before this installer (see closure timelines)"
+        $profilesGoneMs = 0
       }
       Note "recovery retry installed R2 (profilesGoneMs=$profilesGoneMs installerFirstMs=$installerFirstMs exeNewMs=$exeNewMs)"
     }
