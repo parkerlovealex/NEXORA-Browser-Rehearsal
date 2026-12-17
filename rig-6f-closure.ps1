@@ -213,7 +213,7 @@ function Find-ByNameLike($pattern) {
   foreach ($el in (All-Elements $root)) {
     try { if ($el.Current.Name -and $el.Current.Name -match $pattern) { $hits += $el.Current.Name } } catch {}
   }
-  return $hits
+  return ,$hits
 }
 function Dump-Tree($file) {
   $root = Get-Root
@@ -966,10 +966,19 @@ try {
       Save-Shot 'ui-10-offline-deferred-staged-catalog.png'
       Label 'offline relaunch: deferral+staged app update intact, catalog seq6 staged restored over active seq5, nothing installed, no re-ask'
 
-      # Offline checks must fail honestly and destroy nothing.
+      # Offline checks must be honest and destroy nothing. With a
+      # staged package the native offer path legitimately answers
+      # from the revalidated staged metadata after the check
+      # timeout (C2 offline fallback): the card returns to the
+      # deferred wording, never 'Up to date'. A failure wording is
+      # equally honest. Either is accepted and recorded; claiming
+      # up-to-date or losing the staged state is the failure.
       Click-Button 'Check for application updates' 60 | Out-Null
-      $t = Wait-TextLike 'Could not check for updates' 300
-      if (-not $t) { Save-Shot 'fail-offline-app-check.png'; Dump-Tree 'uia-offline-app-check-fail.txt'; Fail 'offline app check did not report failure honestly' }
+      $checkingSeen = Wait-TextLike 'Checking for updates' 60
+      Note "offline app check: checking state observed: $checkingSeen"
+      $t = Wait-TextLike "Could not check for updates|Update $R2Version is ready\. You chose to install it later\." 300
+      if (-not $t) { Save-Shot 'fail-offline-app-check.png'; Dump-Tree 'uia-offline-app-check-fail.txt'; Fail 'offline app check neither failed honestly nor returned the deferred staged state' }
+      if (Test-TextPresent 'Up to date') { Fail 'offline app check claimed Up to date' }
       Note "offline app check reported: $t"
       Assert-AppStaged 'offline-after-failed-app-check' $true | Out-Null
       Save-Shot 'ui-11-offline-app-check-failed.png'
@@ -995,7 +1004,7 @@ try {
       Assert-AppStaged 'offline-final' $true | Out-Null
       if ((Get-ExeVersion) -ne $R1Version) { Fail 'exe version changed while offline' }
       Save-Shot 'ui-12-offline-after-checks.png'
-      Label 'offline checks: app check failed honestly (not up-to-date), catalog staged state preserved, deferral intact, no install'
+      Label 'offline checks: app check honest (deferred staged state via C2 offline fallback or failure wording, never up-to-date), catalog staged state preserved, deferral intact, no install'
     } finally {
       Disengage-Offline
     }
