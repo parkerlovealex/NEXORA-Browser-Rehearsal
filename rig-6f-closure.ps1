@@ -379,6 +379,54 @@ function Double-Click-ButtonAfterText($text, $buttonName, $timeoutSec) {
   Save-Shot 'fail-modal-double.png'
   Fail "modal button not found for double-click: '$buttonName' after '$text'"
 }
+
+function Double-Invoke-Button($name, $timeoutSec) {
+  # Two rapid UIA activations of the same button. A mouse double
+  # click on Restart now opens the confirmation and its second
+  # click lands on the modal backdrop, cancelling it (observed in
+  # runs 50158989728/50161374964) - that tests backdrop dismissal,
+  # not duplicate restart requests. Duplicate requests are two
+  # activations of the action itself.
+  $deadline = (Get-Date).AddSeconds($timeoutSec)
+  while ((Get-Date) -lt $deadline) {
+    $el = Get-ButtonElement $name
+    if ($el) {
+      $first = Invoke-Element $el
+      Start-Sleep -Milliseconds 200
+      $second = $false
+      try { $second = Invoke-Element $el } catch { Note "second invoke $name threw: $($_.Exception.Message)" }
+      Note "double-invoked button: $name (first=$first second=$second)"
+      Start-Sleep 2
+      return $true
+    }
+    Start-Sleep 2
+  }
+  Fail "UI element not found for double-invoke: $name"
+}
+function Double-Invoke-ButtonAfterText($text, $buttonName, $timeoutSec) {
+  $deadline = (Get-Date).AddSeconds($timeoutSec)
+  while ((Get-Date) -lt $deadline) {
+    $root = Get-Root
+    if ($root) {
+      $seen = $false
+      foreach ($el in (All-Elements $root)) {
+        try {
+          if ($el.Current.Name -eq $text) { $seen = $true; continue }
+          if ($seen -and $el.Current.Name -eq $buttonName -and $el.Current.ControlType -eq [System.Windows.Automation.ControlType]::Button) {
+            $first = Invoke-Element $el
+            Start-Sleep -Milliseconds 200
+            $second = $false
+            try { $second = Invoke-Element $el } catch { Note "second modal invoke threw: $($_.Exception.Message)" }
+            Note "double-invoked modal button after '$text': $buttonName (first=$first second=$second)"
+            return $true
+          }
+        } catch {}
+      }
+    }
+    Start-Sleep 2
+  }
+  Fail "modal button not found for double-invoke: '$buttonName' after '$text'"
+}
 function Wait-Gate($budgetSeconds) {
   $deadline = (Get-Date).AddSeconds($budgetSeconds)
   $wizSeen = $false
@@ -1236,7 +1284,7 @@ try {
     # land on the launcher, so bring it forward first.
     if (-not (Activate-App)) { Fail 'could not activate launcher window before double Restart now' }
     Start-Sleep 1
-    Double-Click-Button 'Restart now' 60 | Out-Null
+    Double-Invoke-Button 'Restart now' 60 | Out-Null
     $title = "NEXORA Browser $R2Version is available"
     if (-not (Wait-Element $title 60)) { Save-Shot 'fail-closure-no-modal.png'; Dump-Tree 'uia-closure-no-modal.txt'; Fail 'Restart now confirmation modal did not appear (closure scenario)' }
     $modalNames = Find-ByNameLike 'S6F Alpha|S6F Bravo|S6F Charlie|profiles close first'
@@ -1248,7 +1296,7 @@ try {
     Label 'restart confirmation names all 3 running profiles; no unsaved-changes or team-session confirmation was presented before it (none exist in rig state - those paths NOT VERIFIED here)'
     $tConfirm = Get-Date
     if (-not (Activate-App)) { Fail 'could not activate launcher window before modal double-click' }
-    Double-Click-ButtonAfterText $title 'Restart now' 60 | Out-Null
+    Double-Invoke-ButtonAfterText $title 'Restart now' 60 | Out-Null
     Note "closure: confirmation double-clicked at $($tConfirm.ToString('HH:mm:ss.fff')); timeline polling"
     $profilesGoneMs = $null; $installerFirstMs = $null; $installerPids = @{}
     $exeNewMs = $null; $healthR2 = $null; $duplicateModalHandled = $false
