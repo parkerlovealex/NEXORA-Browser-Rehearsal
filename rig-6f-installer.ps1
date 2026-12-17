@@ -1439,7 +1439,83 @@ try {
     }
   }
 
-  if ($Scenario -in @('fail-exe-lock', 'fail-exe-acl')) {
+
+  if ($Scenario -eq 'fail-exe-lock') {
+    # Proven behaviour (runs 50153656010, 50155527860, 50157769720):
+    # a sharing lock on the exe does NOT make this installer fail -
+    # it terminates the locking process (even a SYSTEM helper that
+    # refuses close/query-end-session) and then installs genuinely.
+    # This scenario asserts exactly that, honestly labelled; the
+    # failure-before-replacing-the-exe case is fail-exe-acl.
+    $script:summary.observations['induced_failure_mechanism'] = 'SYSTEM helper process (scheduled task) holds the installed exe open with FileShare.Read (denies write/delete sharing) and refuses close/query-end-session - genuine OS sharing lock; expected installer behaviour per prior runs: terminate the locker, then install'
+    Run-Phase '4-arm-lock' {
+      Note "induced mechanism: $($script:summary.observations['induced_failure_mechanism'])"
+      $helperScript = Join-Path $env:RUNNER_TEMP 's6f-lock-helper.ps1'
+      $signal = Join-Path $env:RUNNER_TEMP 's6f-lock-held.txt'
+      if (Test-Path $signal) { Remove-Item $signal -Force }
+      @'
+param([string]$Exe, [string]$Signal)
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -ReferencedAssemblies System.Windows.Forms -TypeDefinition @"
+using System;
+using System.Windows.Forms;
+public class LockForm : Form {
+  protected override void WndProc(ref Message m) {
+    if (m.Msg == 0x0011) { m.Result = IntPtr.Zero; return; }
+    if (m.Msg == 0x0010) { return; }
+    base.WndProc(ref m);
+  }
+  protected override void OnFormClosing(FormClosingEventArgs e) { e.Cancel = true; }
+}
+"@
+$lock = [System.IO.File]::Open($Exe, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
+$form = New-Object LockForm
+$form.Text = 'S6F lock helper'
+Set-Content $Signal $PID
+[System.Windows.Forms.Application]::Run($form)
+'@ | Set-Content $helperScript
+      $pwshPath = (Get-Command pwsh).Source
+      $action = New-ScheduledTaskAction -Execute $pwshPath -Argument "-NoProfile -File `"$helperScript`" -Exe `"$exe`" -Signal `"$signal`""
+      $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -RunLevel Highest
+      Register-ScheduledTask -TaskName 'S6FLockHelper' -Action $action -Principal $principal -Force | Out-Null
+      Start-ScheduledTask -TaskName 'S6FLockHelper'
+      $deadline = (Get-Date).AddSeconds(60)
+      while (-not (Test-Path $signal) -and (Get-Date) -lt $deadline) { Start-Sleep 1 }
+      if (-not (Test-Path $signal)) { Fail 'lock helper did not acquire the exe sharing lock' }
+      $script:lockHelperPid = [int](Get-Content $signal -Raw)
+      Note "exe sharing lock held by SYSTEM helper pid=$($script:lockHelperPid)"
+      Record-State 'lock-armed' | Out-Null
+      Save-Shot 'ui-lock-armed.png'
+    }
+    Run-Phase '5-restart-now-locked-exe' {
+      $confirmBtn = Prepare-RestartNow 'locked'
+      $watch = Watch-Install 'locked' 'success' 600 $confirmBtn
+      $script:summary.observations['watch_locked'] = $watch
+      Save-Shot 'ui-locked-after-installer.png'
+      $helperAlive = [bool](Get-Process -Id $script:lockHelperPid -ErrorAction SilentlyContinue)
+      Note "locked: SYSTEM lock helper alive after installer: $helperAlive"
+      $script:summary.observations['lock_helper_alive_after_installer'] = $helperAlive
+      $rec = Record-State 'locked-after'
+      if ($watch.result -ne 'health-r2') {
+        Fail "locked: watcher result $($watch.result) - neither genuine success nor the proven locker-termination outcome"
+      }
+      if ($helperAlive) { Fail 'locked: helper survived yet install succeeded - lock was not actually held' }
+      Assert-HealthVersion $R2Version 'locked' | Out-Null
+      if ((Get-ExeVersion) -ne $R2Version) { Fail "locked: exe FileVersion $(Get-ExeVersion), expected $R2Version" }
+      Note 'locked: installer terminated the SYSTEM locking process and installed genuinely (sharing lock does not block this installer; no false success - health/exe are R2)'
+      if (-not (Activate-App)) { Fail 'locked: could not activate R2 window' }
+      $gateOk = $false
+      for ($try = 0; $try -lt 6 -and -not $gateOk; $try++) { Dismiss-WhatsNew; $gateOk = Wait-Gate 60 }
+      if (-not $gateOk) { Fail 'locked: main UI did not appear on R2' }
+      Dismiss-WhatsNew
+      Assert-StagingCleaned 'locked'
+      Assert-UpToDateCard 'locked'
+      try { Stop-ScheduledTask -TaskName 'S6FLockHelper' -ErrorAction SilentlyContinue } catch {}
+      $script:lockHelperPid = $null
+    }
+  }
+
+  if ($Scenario -eq 'fail-exe-acl') {
     $mechanism = if ($Scenario -eq 'fail-exe-lock') {
       'SYSTEM helper process (scheduled task) holds the installed exe open with FileShare.Read (denies write/delete sharing) and refuses close/query-end-session - genuine OS sharing lock the per-user installer cannot kill away'
     } else {
