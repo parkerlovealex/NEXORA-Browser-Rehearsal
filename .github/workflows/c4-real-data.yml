@@ -1,0 +1,86 @@
+# Stage 6F C4: full TS unit suite against the real published
+# catalog artifacts (the 744-baseline suite: plain unit run skips
+# the real-data tests; with NEXORA_REAL_CATALOG_DIR set and the
+# native validator's attestation present they all run).
+# Test-only, rehearsal repo; app code is checked out read-only at
+# the pinned commit. Nothing is published.
+name: NEXORA - Stage 6F C4 real-data unit suite
+
+on:
+  workflow_dispatch:
+    inputs:
+      app_sha:
+        description: 'Exact parkerlovealex/NEXORA-Browser commit'
+        required: true
+        default: '99df27260c7f533a8c281cc34fae38b8092fc572'
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  real-data:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout app repo at the pinned commit
+        uses: actions/checkout@v4
+        with:
+          repository: parkerlovealex/NEXORA-Browser
+          ref: ${{ inputs.app_sha }}
+          path: app
+      - name: Verify checked-out app commit
+        shell: bash
+        working-directory: app
+        env:
+          EXPECTED_SHA: ${{ inputs.app_sha }}
+        run: |
+          actual=$(git rev-parse HEAD)
+          echo "checked out: $actual"
+          [ "$actual" = "$EXPECTED_SHA" ] || { echo "::error::not the pinned commit"; exit 1; }
+      - name: Install Linux build deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libssl-dev patchelf
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+      - name: npm ci + ui-kit
+        working-directory: app
+        run: |
+          npm ci
+          npm run build:ui-kit
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Download the published sequence 4, 5 and 6 releases
+        run: |
+          set -euo pipefail
+          base="https://github.com/parkerlovealex/NEXORA/releases/download"
+          dest="$RUNNER_TEMP/real-catalog"
+          for id in 2026.12.02.1 2026.12.05.1 2026.12.05.2; do
+            mkdir -p "$dest/$id"
+            for f in catalog-manifest.json catalog-manifest.sig desktop-catalog.json devices.json ua_templates.json; do
+              curl -fsL -o "$dest/$id/$f" "$base/catalog-$id/$f"
+            done
+          done
+          for id in 2026.12.05.1 2026.12.05.2; do
+            curl -fsL -o "$dest/$id/unified-catalog.json" "$base/catalog-$id/unified-catalog.json"
+          done
+          curl -fsL -o "$dest/2026.12.05.2/devices.standard.json" "$base/catalog-2026.12.05.2/devices.standard.json"
+          echo "43fad701fe914234bebcb8912b1a6b5750a60018c3bc423d2857912c28404ee0  $dest/2026.12.02.1/catalog-manifest.json" | sha256sum -c -
+          echo "993cc457c6791e3f1034bd388799f203086d54aac8182a2a76d89aea46722f9d  $dest/2026.12.05.1/catalog-manifest.json" | sha256sum -c -
+          echo "0909f5254a04826e04c8c97fea9932203ac8483ba2ffc0bab5db12521ce90ad8  $dest/2026.12.05.2/catalog-manifest.json" | sha256sum -c -
+          test "$(stat -c%s "$dest/2026.12.05.2/devices.standard.json")" = "68926996"
+          echo "96ad0529366e41681980131d673bbc77acabaa05ef0c47ea12a547bcc6774519  $dest/2026.12.05.2/devices.standard.json" | sha256sum -c -
+      - name: Native validator attestation
+        working-directory: app
+        env:
+          NEXORA_GROUPED_REAL_ARTIFACT: ${{ runner.temp }}/real-catalog/2026.12.05.2/devices.standard.json
+          NEXORA_GROUPED_ATTESTATION_OUT: ${{ runner.temp }}/real-catalog/attestation-seq6.json
+        run: cargo test --manifest-path src-tauri/Cargo.toml --lib grouped_validation_real -- --nocapture
+      - name: Full TS unit suite with real catalog data
+        working-directory: app
+        env:
+          NEXORA_REAL_CATALOG_DIR: ${{ runner.temp }}/real-catalog
+        run: npm run test:unit
