@@ -447,7 +447,10 @@ function Start-Server {
   if ($script:serverProc -and -not $script:serverProc.HasExited) { Note 'server already running'; return }
   $python = (Get-Command python -ErrorAction SilentlyContinue).Source
   if (-not $python) { $python = (Get-Command python3).Source }
-  $args = @($ServerScript, '--port', '8799', '--package', $R2Package, '--latest-json', $R2LatestJson, '--package232', $R3Package, '--sig232', $R3Sig, '--control', $controlFile, '--log', $serverLog)
+  # Quote every path: Start-Process joins ArgumentList unquoted and
+  # the R3 setup name contains spaces.
+  $q = { param($v) '"' + $v + '"' }
+  $args = @((& $q $ServerScript), '--port', '8799', '--package', (& $q $R2Package), '--latest-json', (& $q $R2LatestJson), '--package232', (& $q $R3Package), '--sig232', (& $q $R3Sig), '--control', (& $q $controlFile), '--log', (& $q $serverLog))
   $script:serverProc = Start-Process $python -ArgumentList $args -PassThru -WindowStyle Hidden `
     -RedirectStandardOutput (Join-Path $ev 'server-stdout.txt') -RedirectStandardError (Join-Path $ev 'server-stderr.txt')
   $ok = Wait-Until 'server-start' 30 { $null -ne (Get-ServerHealth) }
