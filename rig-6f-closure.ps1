@@ -490,12 +490,24 @@ function Dismiss-UpdatePromptLater($label) {
 function Open-UpdatesCard($label) {
   if (-not (Activate-App)) { Fail "${label}: could not activate the app window" }
   Dismiss-WhatsNew
-  Dismiss-UpdatePromptLater $label | Out-Null
-  Click-Button 'Settings' 90 | Out-Null
-  Click-Button 'Updates' 90 | Out-Null
-  $el = Wait-Element 'Update status' 90
-  if (-not $el) { Dump-Tree "uia-updates-open-fail-$label.txt"; Save-Shot "fail-updates-open-$label.png"; Fail "${label}: Updates card did not open" }
-  Note "${label}: Settings -> Updates open"
+  # The background update prompt can land mid-navigation and modal-
+  # block the Settings list; answer Later and retry the navigation.
+  for ($attempt = 1; $attempt -le 4; $attempt++) {
+    Dismiss-UpdatePromptLater $label | Out-Null
+    try {
+      Click-Button 'Settings' 30 | Out-Null
+      Dismiss-UpdatePromptLater $label | Out-Null
+      Click-Button 'Updates' 30 | Out-Null
+    } catch {
+      Note "${label}: Updates navigation attempt $attempt blocked ($($_.Exception.Message)); dismissing any prompt and retrying"
+      Dismiss-UpdatePromptLater $label | Out-Null
+      continue
+    }
+    $el = Wait-Element 'Update status' 30
+    if ($el) { Note "${label}: Settings -> Updates open (attempt $attempt)"; return }
+    Dismiss-UpdatePromptLater $label | Out-Null
+  }
+  Dump-Tree "uia-updates-open-fail-$label.txt"; Save-Shot "fail-updates-open-$label.png"; Fail "${label}: Updates card did not open"
 }
 function Refresh-UpdatesCard {
   try {
