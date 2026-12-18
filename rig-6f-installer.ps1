@@ -49,8 +49,8 @@ param(
   [string]$EvidenceDir = (Join-Path $env:RUNNER_TEMP 'evidence-6f'),
   [string]$R1Version = '2.3.0',
   [string]$R2Version = '2.3.1',
-  [string]$ExpectedR1Sha256 = '28052fa0af18fb033b35a4ddc5b285111ccafec371754db08a88996d8f9c4e61',
-  [string]$ExpectedR2Sha256 = 'f3efeaccd75b47c007b00c27e7e5321e4cec2d8365feab1c2d7ac8bdaf2533ac'
+  [string]$ExpectedR1Sha256 = '9e5d00e11f09547ac6ed984eff8eb866fc3258eac64c97467dad5c7825162291',
+  [string]$ExpectedR2Sha256 = 'facd871f2620690f3850f776813dffb636d88250d841294e296071b3fade5ba0'
 )
 $ErrorActionPreference = 'Stop'
 $ev = $EvidenceDir
